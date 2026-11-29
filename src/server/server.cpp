@@ -1,5 +1,5 @@
 /*!
- *  Copyright (c) 2023 by Contributors
+ *  Copyright (c) 2026 Advanced Micro Devices, Inc.
  * \file server.cpp
  * \brief WebServer class and related declarations
  * \author FastFlowLM Team
@@ -7,12 +7,103 @@
  *  \version 0.9.24
  */
 #include "server.hpp"
+#include "device_load.hpp"
 #include "rest_handler.hpp"
+#include "utils/json_log.hpp"
+#include "utils/log_privacy.hpp"
 #include <sstream>
 #include <thread>
 #include <iostream>
 #include <iomanip>
 #include <locale>
+#include <array>
+
+namespace {
+/// Populate a non-streaming HTTP error response in the target protocol's wire shape.
+void apply_error_response(http::response<http::string_body>& res,
+                          flm::error_model::Protocol proto,
+                          const flm::error_model::ErrorValue& err) {
+    const int status = flm::error_model::normalize_status(err.status);
+    res.result(static_cast<http::status>(status));
+    res.set(http::field::content_type, "application/json");
+    res.body() = flm::error_model::dump_json(flm::error_model::body_for(proto, err));
+    if (status == 503) {
+        res.set(http::field::retry_after, "1");
+    }
+    res.prepare_payload();
+}
+
+/// Reject a connection over the connection limit with a real HTTP 503 instead of a bare close.
+/// The request is not read; after the reply the write side is shut down and the read side is
+/// drained (bounded by a timer) so the kernel does not answer unread request bytes with a RST.
+struct ConnectionRejecter : std::enable_shared_from_this<ConnectionRejecter> {
+    // The io_context runs on several threads: a strand keeps the timeout's close() from
+    // racing the write/read handlers on the same socket.
+    net::strand<net::any_io_executor> strand;
+    tcp::socket socket;
+    net::steady_timer timer;
+    std::string reply;
+    std::array<char, 4096> sink{};
+
+    explicit ConnectionRejecter(tcp::socket s)
+        : strand(net::make_strand(s.get_executor())), socket(std::move(s)), timer(strand) {}
+
+    /// cors_wildcard: write "Access-Control-Allow-Origin: *". The request is never read, so its
+    /// Origin is unknown; only a server configured to allow every origin can grant it here.
+    void start(size_t limit, bool cors_wildcard) {
+        const flm::error_model::ErrorValue err{
+            503,
+            "service_unavailable_error",
+            "Server is at its connection limit (" + std::to_string(limit) +
+                "). Please try again later."
+        };
+        const std::string body = flm::error_model::dump_json(
+            flm::error_model::body_for(flm::error_model::Protocol::OpenAI, err));
+        reply = std::string("HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                "Retry-After: 1\r\n"
+                "Connection: close\r\n") +
+                (cors_wildcard ? "Access-Control-Allow-Origin: *\r\n" : "") +
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto self = shared_from_this();
+        timer.expires_after(std::chrono::seconds(5));
+        timer.async_wait(net::bind_executor(strand, [self](beast::error_code ec) {
+            if (!ec) { beast::error_code ignore; self->socket.close(ignore); }
+        }));
+        // Start the write on the strand too, so it is ordered against the timer handler.
+        net::dispatch(strand, [self] {
+            net::async_write(self->socket, net::buffer(self->reply),
+                net::bind_executor(self->strand, [self](beast::error_code ec, std::size_t) {
+                    if (ec) { self->finish(); return; }
+                    beast::error_code ignore;
+                    self->socket.shutdown(tcp::socket::shutdown_send, ignore);
+                    self->drain();
+                }));
+        });
+    }
+
+    void drain() {
+        auto self = shared_from_this();
+        socket.async_read_some(net::buffer(sink),
+            net::bind_executor(strand, [self](beast::error_code ec, std::size_t) {
+                if (ec) { self->finish(); return; }
+                self->drain();
+            }));
+    }
+
+    void finish() {
+        beast::error_code ignore;
+        timer.cancel();
+        socket.close(ignore);
+    }
+};
+
+/// Write the Access-Control-* headers http_guard chose (none with --cors 0).
+template <class Response>
+void set_cors_headers(Response& res, const flm::http_guard::HeaderList& headers) {
+    for (const auto& [name, value] : headers) res.set(name, value);
+}
+} // namespace
 
 
 // Global NPU access control
@@ -56,7 +147,8 @@ std::string utf8_truncate_middle(const std::string& input, size_t head_count, si
 }
 
 ///@brief brief print request
-///@param request the request
+///@param request the request, already parsed with json_log::parse (long strings cut)
+///@note prints user text: called only when FLM_LOG_CONTENT asks for it (json_log::summary otherwise)
 void brief_print_message_request(nlohmann::json request) {
     // if request has "messages" or "message" field, the context in meassages shall be printed briefly
     
@@ -80,7 +172,9 @@ void brief_print_message_request(nlohmann::json request) {
                             contentItem["text"] = utf8_truncate_middle(text, 10, 10);
                         }
                     }
-                    else if (contentItem.contains("type") && contentItem["type"] == "image_url") {
+                    else if (contentItem.contains("type") && contentItem["type"] == "image_url" &&
+                             contentItem["image_url"].is_object() && contentItem["image_url"].contains("url") &&
+                             contentItem["image_url"]["url"].is_string()) {
                         std::string image_url = contentItem["image_url"]["url"].get<std::string>();
                         if (image_url.size() > 20) {
                             contentItem["image_url"]["url"] = utf8_truncate_middle(image_url, 10, 10);
@@ -119,7 +213,7 @@ void brief_print_message_request(nlohmann::json request) {
     }
 
     header_print("LOG", "Body: ");
-    std::string brief_body = request.dump(4);
+    std::string brief_body = json_log::dump(request);
     std::cout << brief_body << std::endl;
 }
 
@@ -130,7 +224,7 @@ void brief_print_message_response(nlohmann::json request) {
 }
 
 // NPU Access Manager implementation
-bool NPUAccessManager::try_acquire_npu_access() {
+bool AcceleratorAccessManager::try_acquire_npu_access() {
     std::lock_guard<std::mutex> lock(g_npu_access_mutex);
     if (g_npu_in_use.load()) {
         return false; // NPU is already in use
@@ -140,33 +234,20 @@ bool NPUAccessManager::try_acquire_npu_access() {
     return true;
 }
 
-void NPUAccessManager::release_npu_access() {
+void AcceleratorAccessManager::release_npu_access() {
 
-    header_print("🔵 ", "NPU Lock Released!" );
+    header_print("🔵 ", "Accelerator lock released");
     std::lock_guard<std::mutex> lock(g_npu_access_mutex);
     g_npu_in_use.store(false);
     g_npu_active_requests.fetch_sub(1);
 }
 
-bool NPUAccessManager::is_npu_available() {
+bool AcceleratorAccessManager::is_npu_available() {
     return !g_npu_in_use.load();
 }
 
-int NPUAccessManager::get_active_npu_requests() {
+int AcceleratorAccessManager::get_active_npu_requests() {
     return g_npu_active_requests.load();
-}
-
-// Helper function to check if an endpoint requires NPU access
-bool requires_npu_access(const std::string& method, const std::string& path) {
-    // NPU-intensive endpoints that should be restricted to one user at a time
-    if (method == "POST") {
-        return path == "/api/generate" || 
-               path == "/api/chat" || 
-               path == "/v1/chat/completions" ||
-               path == "/v1/audio/transcriptions" ||
-               path == "/v1/embeddings";
-    }
-    return false;
 }
 
 ///@brief HttpSession class implementation
@@ -185,13 +266,38 @@ HttpSession::HttpSession(tcp::socket socket, WebServer& server)
     header_print("🔗 ", "TCP connection established - Remote: " + socket_.remote_endpoint().address().to_string() + ":" + std::to_string(socket_.remote_endpoint().port()));
 }
 
+///@brief destructor: a session never outlives its slot in the connection limit
+HttpSession::~HttpSession() {
+    release_connection();
+}
+
+///@brief release this connection's slot (idempotent; every close path may call it)
+void HttpSession::release_connection() {
+    if (!connection_released_.exchange(true)) {
+        server_.active_connections_.fetch_sub(1);
+    }
+}
+
 ///@brief start
 void HttpSession::start(bool cors) {
     read_request(cors);
 }
 
+void HttpSession::abort_open_stream(flm::error_model::Protocol proto, const flm::error_model::ErrorValue& err) {
+    if (stream_finished_.load()) {
+        return;
+    }
+    // The client gets the error in the stream's own format, and the stream is ended, not cut off
+    if (const auto frames = flm::error_model::stream_abort_frames(proto, err)) {
+        write_streaming_response(json(*frames), true);
+    } else {
+        close_connection();
+    }
+}
+
 ///@brief close connection
 void HttpSession::close_connection() {
+    stream_finished_.store(true);
     boost::system::error_code ec;
     
     // Debug: Log TCP connection disconnection
@@ -201,7 +307,8 @@ void HttpSession::close_connection() {
         header_print("🔒 ", "TCP connection closing - Remote endpoint unavailable");
     }
     socket_.shutdown(tcp::socket::shutdown_both, ec);
-    server_.active_connections_.fetch_sub(1);
+    socket_.cancel(ec);
+    release_connection();
 }
 
 ///@brief read request
@@ -224,14 +331,19 @@ void HttpSession::read_request(bool cors) {
 
             // Handle body too large explicitly with 413
             if (ec == http::error::body_limit) {
+                // The header was read: keep it so the reply's CORS headers and protocol see it.
+                self->req_ = parser->release();
                 self->res_ = {};
                 self->res_.version(11);
-                self->res_.result(http::status::payload_too_large);
-                self->res_.set(http::field::content_type, "application/json");
                 self->res_.keep_alive(false);
-                json err = {{"error", "Request payload too large"}, {"max_bytes", self->server_.get_max_body_size_bytes()}};
-                self->res_.body() = err.dump();
-                self->res_.prepare_payload();
+                const auto proto = flm::error_model::protocol_for_path(
+                    std::string_view(self->req_.target().data(), self->req_.target().size()));
+                const flm::error_model::ErrorValue err{
+                    413,
+                    "invalid_request_error",
+                    "Request payload too large (max " + std::to_string(self->server_.get_max_body_size_bytes()) + " bytes)."
+                };
+                apply_error_response(self->res_, proto, err);
                 self->write_response();
                 return;
             }
@@ -242,13 +354,41 @@ void HttpSession::read_request(bool cors) {
             } catch (...) {
                 header_print("🔒 ", "TCP connection closed - Remote endpoint unavailable");
             }
-            self->server_.active_connections_.fetch_sub(1);
+            self->release_connection();
         });
 }
 
 ///@brief handle request
 
 void HttpSession::handle_request(bool cors) {
+    // --- Origin and Host checks, before anything else (preflight included) ---
+    // A web page may send "simple" requests here without a preflight, and they have effects
+    // (/api/pull, /api/cancel, model switches) even when the page cannot read the reply. A page
+    // from a foreign origin, or one reached through a foreign Host name (DNS rebinding), is
+    // refused before routing.
+    {
+        const auto& policy = server_.origin_policy();
+        const std::string origin(req_[http::field::origin]);
+        const std::string host(req_[http::field::host]);
+        const bool origin_ok = flm::http_guard::origin_allowed(policy, origin);
+        if (!origin_ok || !flm::http_guard::host_allowed(policy, host)) {
+            const std::string message = !origin_ok
+                ? "Origin '" + origin + "' is not allowed. Start flm serve with --cors-origins \"" + origin +
+                      "\" to allow it (\"*\" allows every origin)."
+                : "Host '" + host + "' is not allowed for a server bound to a loopback address. If a proxy "
+                  "forwards this name, add its origin to --cors-origins (e.g. \"https://" + host + "\").";
+            header_print("🚫 ", message);
+            const auto proto = flm::error_model::protocol_for_path(
+                std::string_view(req_.target().data(), req_.target().size()));
+            res_ = {};
+            res_.version(req_.version());
+            res_.keep_alive(false);
+            apply_error_response(res_, proto, flm::error_model::ErrorValue{403, "invalid_request_error", message});
+            write_response();
+            return;
+        }
+    }
+
     // --- BEGIN: Preflight (OPTIONS) request handling ---
     if (req_.method() == http::verb::options && cors) {
         header_print("✈️ ", "Handling Preflight (OPTIONS) request");
@@ -256,12 +396,11 @@ void HttpSession::handle_request(bool cors) {
         // reponse empty body for OPTIONS
         auto options_res = std::make_shared<http::response<http::empty_body>>();
         options_res->version(req_.version());
-        options_res->result(http::status::ok); 
+        options_res->result(http::status::ok);
         options_res->keep_alive(req_.keep_alive());
 
-        options_res->set("Access-Control-Allow-Origin", "*");
-        options_res->set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        options_res->set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+        set_cors_headers(*options_res, flm::http_guard::cors_headers(server_.origin_policy(),
+            req_[http::field::origin], req_[http::field::access_control_request_headers], true));
 
         options_res->prepare_payload();
         auto self = shared_from_this();
@@ -284,13 +423,44 @@ void HttpSession::handle_request(bool cors) {
     res_.version(req_.version());
     res_.keep_alive(req_.keep_alive());
 
-    // Handle the request through the server
-    bool deferred = server_.handle_request(req_, res_, socket_, shared_from_this());
+    // Handle the request through the server. Nothing may escape into ioc.run(): answer 500
+    // (or, mid-stream, an error frame that ends the stream) instead of leaving the client without a reply.
+    bool deferred = false;
+    const auto proto = flm::error_model::protocol_for_path(
+        std::string_view(req_.target().data(), req_.target().size()));
+    try {
+        deferred = server_.handle_request(req_, res_, socket_, shared_from_this());
+    } catch (const std::exception& e) {
+        header_print("LOG", "Unhandled exception in request: " + std::string(e.what()));
+        deferred = false;
+        auto err = flm::error_model::exception_error(e);
+        if (err.status == 500) err.message = "Internal server error: " + err.message;
+        if (try_begin_response()) {
+            res_ = {};
+            res_.version(req_.version());
+            res_.keep_alive(false);
+            apply_error_response(res_, proto, err);
+        } else if (is_streaming_.load()) {
+            abort_open_stream(proto, err);
+        }
+    } catch (...) {
+        header_print("LOG", "Unknown unhandled exception in request");
+        deferred = false;
+        const flm::error_model::ErrorValue err{500, "server_error", "Internal server error"};
+        if (try_begin_response()) {
+            res_ = {};
+            res_.version(req_.version());
+            res_.keep_alive(false);
+            apply_error_response(res_, proto, err);
+        } else if (is_streaming_.load()) {
+            abort_open_stream(proto, err);
+        }
+    }
 
     // Clear the buffer after processing to prevent data accumulation
     buffer_.consume(buffer_.size());
 
-    if (!is_streaming_ && !deferred) {
+    if (!deferred && !is_streaming_.load()) {
         write_response();
     } else {
         // For streaming responses, we need to handle connection cleanup differently
@@ -300,6 +470,9 @@ void HttpSession::handle_request(bool cors) {
 
 ///@brief write response
 void HttpSession::write_response() {
+    if (is_streaming_.load()) {
+        return;
+    }
     auto self = shared_from_this();
 
     // header_print("⬆️ ", "Outgoing Response: ");
@@ -322,16 +495,15 @@ void HttpSession::write_response() {
 
     std::cout << "================================================" << std::endl;
 
-    res_.set("Access-Control-Allow-Origin", "*");
-    res_.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res_.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+    // Every non-streaming exit (normal, 4xx/5xx, 404, 413, 503 queue full) passes here.
+    set_cors_headers(res_, flm::http_guard::cors_headers(server_.origin_policy(), req_[http::field::origin]));
 
 
     http::async_write(socket_, res_,
         [self](beast::error_code ec, std::size_t) {
             self->socket_.shutdown(tcp::socket::shutdown_both, ec);
             // Decrement connection counter for non-keep-alive connections
-            self->server_.active_connections_.fetch_sub(1);
+            self->release_connection();
             try {
                 header_print("🔒 ", "TCP connection closed - Remote: " + self->socket_.remote_endpoint().address().to_string() + ":" + std::to_string(self->socket_.remote_endpoint().port()));
             }
@@ -393,9 +565,15 @@ void HttpSession::start_client_disconnect_monitor(std::shared_ptr<CancellationTo
 ///@param data the data
 ///@param is_final the is final
 void HttpSession::write_streaming_response(const json& data, bool is_final) {
-    if (!is_streaming_) {
+    if (stream_finished_.load()) {
+        return;
+    }
+    if (!is_streaming_.load()) {
+        if (!try_begin_response()) {
+            return;
+        }
+        is_streaming_.store(true);
         // Initialize streaming response headers
-        is_streaming_ = true;
         res_.result(http::status::ok);
         res_.set(http::field::content_type, "application/x-ndjson");
         res_.set(http::field::cache_control, "no-cache");
@@ -408,15 +586,24 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
         headers += "Cache-Control: no-cache\r\n";
         headers += "Connection: keep-alive\r\n";
         headers += "Transfer-Encoding: chunked\r\n";
-        headers += "Access-Control-Allow-Origin: *\r\n";
-        headers += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-        headers += "Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n";
+        for (const auto& [name, value] : flm::http_guard::cors_headers(server_.origin_policy(), req_[http::field::origin])) {
+            headers += name + ": " + value + "\r\n";
+        }
         headers += "\r\n";
         
         // Send headers synchronously
         boost::system::error_code ec;
         net::write(socket_, net::buffer(headers), ec);
-        if (ec) return;
+        if (ec) {
+            stream_finished_.store(true);
+            if (cancellation_token_ && !cancellation_token_->completed()) {
+                cancellation_token_->cancel();
+            }
+            boost::system::error_code ignore_ec;
+            socket_.close(ignore_ec);
+            release_connection();
+            return;
+        }
     }
     
     // Send this chunk immediately
@@ -427,66 +614,55 @@ void HttpSession::write_streaming_response(const json& data, bool is_final) {
 ///@param data the data
 ///@param is_final the is final
 void HttpSession::send_chunk_data(const json& data, bool is_final) {
-    std::string chunk_content;
-    
-    // Check if the data is a string (pre-formatted SSE with "data: " prefix)
-    if (data.is_string()) {
-        std::string data_str = data.get<std::string>();
-        // If it starts with "data: ", it's already formatted for SSE
-        if (data_str.substr(0, 6) == "data: ") {
-            chunk_content = data_str;
-        } else {
-            // Regular JSON string, add single newline for Ollama format
-            chunk_content = data_str;
-        }
-    } else {
-        // Regular JSON object, format for Ollama compatibility
-        chunk_content = data.dump() + "\n";
-    }
-    
-    // std::cout << "Chunk: " << chunk_content;
-    
-    // HTTP chunked format: size in hex + \r\n + data + \r\n
-    std::ostringstream chunk_size;
-    chunk_size << std::hex << chunk_content.length();
-    std::string http_chunk;
-    //if(is_final)
-    //    http_chunk = chunk_content + "\r\n";
-    //else
-    http_chunk = chunk_size.str() + "\r\n" + chunk_content + "\r\n";
-
-
-    // Send chunk immediately
-    boost::system::error_code ec;
-    net::write(socket_, net::buffer(http_chunk), ec);
-    
-    if (ec) {
-        if (cancellation_token_ && !cancellation_token_->completed()) {
-            cancellation_token_->cancel(); 
-        }
-
-        //socket_.shutdown(tcp::socket::shutdown_both, ec);
-        //server_.active_connections_.fetch_sub(1);
-
-        boost::system::error_code ignore_ec;
-        socket_.close(ignore_ec);
+    if (stream_finished_.load()) {
         return;
     }
+    const std::string chunk_content = data.is_string()
+        ? data.get<std::string>()
+        : flm::error_model::dump_json(data) + "\n";
 
-    if (is_final) {
-        // Send final chunk (0-length chunk to end stream)
+    boost::system::error_code ec;
+    if (!chunk_content.empty()) {
+        // HTTP chunked format: size in hex + \r\n + data + \r\n
+        std::ostringstream chunk_size;
+        chunk_size << std::hex << chunk_content.length();
+        std::string http_chunk = chunk_size.str() + "\r\n" + chunk_content + "\r\n";
+
+        net::write(socket_, net::buffer(http_chunk), ec);
+        if (ec) {
+            stream_finished_.store(true);
+            if (cancellation_token_ && !cancellation_token_->completed()) {
+                cancellation_token_->cancel();
+            }
+            boost::system::error_code ignore_ec;
+            socket_.close(ignore_ec);
+            release_connection();
+            return;
+        }
+    }
+
+    if (is_final && !stream_finished_.exchange(true)) {
+        // Send final chunk (0-length chunk to end stream) at most once
         std::string final_chunk = "0\r\n\r\n";
         net::write(socket_, net::buffer(final_chunk), ec);
         header_print("🔒 ", "Closing TCP connection (streaming, non-keep-alive)");
         socket_.shutdown(tcp::socket::shutdown_both, ec);
+        socket_.cancel(ec);
         // Decrement connection counter for non-keep-alive connections
-        server_.active_connections_.fetch_sub(1);
+        release_connection();
     }
 }
 
 ///@brief WebServer implementation
 ///@param port the port
-WebServer::WebServer(std::string host, int port, bool cors) : acceptor(ioc, {net::ip::make_address(host), static_cast<unsigned short>(port)}), running(false), port(port), cors(cors) {}
+WebServer::WebServer(std::string host, int port, bool cors) : acceptor(ioc, {net::ip::make_address(host), static_cast<unsigned short>(port)}), running(false), port(port), cors(cors) {
+    origin_policy_.cors = cors;
+    // On a loopback bind a request must also name a local Host (DNS rebinding); a server bound
+    // to 0.0.0.0 or a LAN address is reached by names this process cannot know.
+    origin_policy_.check_host = flm::http_guard::is_loopback_bind(host);
+    boost::system::error_code ec;
+    origin_policy_.hostname = net::ip::host_name(ec);
+}
 
 ///@brief destructor
 WebServer::~WebServer() {
@@ -501,10 +677,18 @@ void WebServer::start() {
     // Run the I/O service on multiple threads for better concurrency
     for (size_t i = 0; i < io_thread_count_; ++i) {
         io_threads_.emplace_back([this]() {
-            try {
-                ioc.run();
-            } catch (const std::exception& e) {
-                header_print("LOG", "Error in WebServer I/O thread: " + std::string(e.what()));
+            // An exception escaping a handler unwinds run(); asio allows calling run() again, so
+            // keep this thread serving instead of losing one I/O thread per escaped exception.
+            for (;;) {
+                try {
+                    ioc.run();
+                    break;  // run() returned normally: the server is stopping
+                } catch (const std::exception& e) {
+                    header_print("LOG", "Error in WebServer I/O thread (continuing): " + std::string(e.what()));
+                } catch (...) {
+                    header_print("LOG", "Unknown error in WebServer I/O thread (continuing)");
+                }
+                if (!running) break;
             }
         });
     }
@@ -561,7 +745,7 @@ bool WebServer::cancel_request(const std::string& request_id) {
 ///@param handler the handler
 void WebServer::register_handler(const std::string& method, const std::string& path, RequestHandler handler) {
     std::string key = method + " " + path;
-    routes[key] = handler;
+    routes[key] = std::move(handler);
 }
 
 ///@brief do accept
@@ -571,9 +755,8 @@ void WebServer::do_accept() {
             if (!ec) {
                 // Check connection limit
                 if (active_connections_.load() >= max_connections_) {
-                    header_print("LOG", "Connection limit reached (" + std::to_string(max_connections_) + "), rejecting new connection");
-                    // Close the socket and continue accepting
-                    socket.close();
+                    header_print("LOG", "Connection limit reached (" + std::to_string(max_connections_) + "), rejecting new connection with 503");
+                    std::make_shared<ConnectionRejecter>(std::move(socket))->start(max_connections_, origin_policy_.cors && origin_policy_.allow_any);
                 } else {
                     // Increment connection counter
                     active_connections_.fetch_add(1);
@@ -591,37 +774,15 @@ void WebServer::do_accept() {
 
 ///@brief process_next_npu_request Handles one queued NPU task at a time
 void WebServer::process_next_npu_request() {
-    {
-        std::lock_guard<std::mutex> lock(npu_queue_mutex_);
-    if (npu_request_queue_.empty()) {
-        NPUAccessManager::release_npu_access();
-        return; // Queue is empty, NPU is free
-    }
-    }
-
-    // NPU cooldown before running the next queued task.
-    constexpr auto npu_cooldown = std::chrono::milliseconds(333);
-    std::this_thread::sleep_for(npu_cooldown);
-
-    std::function<void()> task;
-    size_t remaining = 0;
-    {
-        std::lock_guard<std::mutex> lock(npu_queue_mutex_);
-        if (npu_request_queue_.empty()) {
-            NPUAccessManager::release_npu_access();
-            return;
-        }
-
-        task = npu_request_queue_.front();
-        npu_request_queue_.pop();
-        remaining = npu_request_queue_.size();
-    }
-
-    header_print("🟡 ", "Dequeuing NPU request (" + std::to_string(remaining) + " remaining)...");
-
-    // Post the task to be executed by the io_context
-    net::post(ioc, task);
- 
+    npu_request_coordinator_.complete_current(
+        [this](AcceleratorRequestCoordinator::Task task) {
+            const auto remaining = npu_request_coordinator_.size();
+            header_print("🟡 ", "Dequeuing accelerator request (" +
+                std::to_string(remaining) + " remaining)...");
+            net::post(ioc, std::move(task));
+        },
+        [] { AcceleratorAccessManager::release_npu_access(); },
+        std::chrono::milliseconds(333));
 }
 
 ///@brief handle request
@@ -638,7 +799,9 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     std::cout << "================================================" << std::endl;
     header_print("⬇️ ", "Incoming Request: " << req.method_string());
     header_print("LOG", "Time stamp: " << get_current_time_string()); // hh:mm:ss mm:dd:yyyy
-    header_print("LOG", "Target: " << req.target());
+    // user text stays out of the log unless FLM_LOG_CONTENT asks for it: no query, and a summary of the body
+    const bool log_content = flm::log_privacy::content_enabled();
+    header_print("LOG", "Target: " << json_log::target(std::string_view(req.target().data(), req.target().size()), log_content));
     header_print("LOG", "Version: " << req.version());
     header_print("LOG", "Keep-Alive: " << req.keep_alive());
     json request_json_log;
@@ -648,9 +811,16 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             std::string content_type = std::string(req[http::field::content_type]);
 
             if (content_type.find("application/json") != std::string::npos) {
-                json request_json_log = json::parse(req.body());
-                brief_print_message_request(request_json_log);
+                // Decide on the Content-Type, not on whether this log-only parse succeeds:
+                // a malformed body must still reach the parse below and get its 400.
                 is_json = true;
+                if (log_content) {
+                    // cut long strings (image / audio data) as they are read: never logged, nor copied, whole
+                    brief_print_message_request(json_log::parse(req.body()));
+                } else {
+                    header_print("LOG", "Body (" << req.body().size() << " bytes; FLM_LOG_CONTENT=1 shows the text): "
+                                            << json_log::summary(req.body()));
+                }
             }
             else if (content_type.find("multipart/form-data") != std::string::npos) {
                 // print some request info 
@@ -658,38 +828,42 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         }
     }
     catch (const std::exception& e) {
-        header_print("LOG", "Error parsing request body: " + std::string(e.what()));
+        header_print("LOG", "Error parsing request body: " + json_log::what(e, log_content));
     }
 
     // Route lookup
-    std::string key = std::string(req.method_string()) + " " + std::string(req.target());
+    // Routes match on the path alone: "/v1/models?x=1" and "/v1/models/" are "/v1/models".
+    const std::string path = flm::http_guard::route_path(std::string_view(req.target().data(), req.target().size()));
+    std::string key = std::string(req.method_string()) + " " + path;
     auto it = routes.find(key);
     if (it == routes.end()) {
-        // No route: respond 404 synchronously.
-        res.result(http::status::not_found);
-        res.body() = json{ {"error", "Not Found"} }.dump();
-        res.set(http::field::content_type, is_json ? "application/json" : "multipart/form-data");
-        res.prepare_payload();
-        return false; 
+        // No route: respond 404 synchronously in the path's wire protocol.
+        apply_error_response(res, flm::error_model::protocol_for_path(path),
+                             flm::error_model::ErrorValue{404, "not_found_error", "Not Found"});
+        return false;
     }
 
+    const auto route_proto = flm::error_model::protocol_for_path(path);
     // Decide if this handler needs exclusive NPU access.
-    bool needs_npu = requires_npu_access(std::string(req.method_string()), std::string(req.target()));
+    bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
 
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
     auto* req_ptr = &req;
     auto* res_ptr = &res;
 
     // Define a task lambda with is_deferred flag
-    auto process_task = [this, it, req_ptr, res_ptr, session, needs_npu, key, is_json](bool is_deferred) {
+    auto process_task = [this, it, route_proto, req_ptr, res_ptr, session, needs_npu, key, path, is_json](bool is_deferred) {
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
+        AcceleratorRequestCompletionGuard completion([this, needs_npu] {
+            if (needs_npu) process_next_npu_request();
+        });
 
         // Parse JSON request body
         json request_json;
         try {
             if (!req_ref.body().empty()) {
-                if(is_json)
+                if(is_json && !reads_raw_body(std::string(req_ref.method_string()), path))
                     request_json = json::parse(req_ref.body());
                 //else 
                     //do some parse to the MultiPart request?
@@ -697,17 +871,12 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             }
         }
         catch (const std::exception& e) {
-            res_ref.result(http::status::bad_request);
-            res_ref.body() = json{ {"error", "Invalid JSON"} }.dump();
-            res_ref.set(http::field::content_type, "application/json");
-            res_ref.prepare_payload();
+            header_print("LOG", "Invalid JSON request body: " + json_log::what(e, flm::log_privacy::content_enabled()));
+            apply_error_response(res_ref, route_proto,
+                                 flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON: " + json_log::what(e)});
 
             // Only write from callback when deferred
             if (is_deferred && session) session->write_response_from_callback();
-
-            if (needs_npu) {
-                this->process_next_npu_request();
-            }
             return;
         }
 
@@ -715,8 +884,9 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         session->set_cancellation_token(cancellation_token);
 
         std::string request_id;
-        if (request_json.contains("request_id")) {
-            request_id = request_json["request_id"];
+        if (request_json.is_object() && request_json.contains("request_id") &&
+            request_json["request_id"].is_string()) {
+            request_id = request_json["request_id"].get<std::string>();
         }
         else {
             static std::atomic<int> counter{ 0 };
@@ -725,34 +895,55 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
         register_active_request(request_id, cancellation_token);
 
-        // catch is_deferred 
-        auto send_response = [res_ptr, session, this, request_id, needs_npu, is_deferred, cancellation_token](const json& response_data) {
-            auto& response_ref = *res_ptr;
-            http::status status = http::status::ok;
-
-            if (response_data.contains("error") &&
-                response_data["error"].contains("code"))
-            {
-                int code = response_data["error"]["code"].get<int>();
-
-                if (code == 400) {
-                    status = http::status::bad_request;
+        // catch is_deferred
+        auto send_response = [res_ptr, session, this, route_proto, request_id, needs_npu, is_deferred, cancellation_token](const json& response_data) {
+            if (session && session->is_streaming()) {
+                cancellation_token->complete();
+                unregister_active_request(request_id);
+                if (!session->stream_finished()) {
+                    const auto err = flm::error_model::extract_error(response_data)
+                        .value_or(flm::error_model::ErrorValue{500, "server_error", "Internal server error"});
+                    session->abort_open_stream(route_proto, err);
                 }
-                //else if () {
-
-                //}
+                return;
             }
-
-            response_ref.result(status);
-            response_ref.body() = response_data.dump();
-            response_ref.set(http::field::content_type, "application/json");
-            response_ref.prepare_payload();
+            // Prepare the payload before claiming the session response slot so a throw here
+            // cannot lock out a subsequent error reply.
+            http::response<http::string_body> staged;
+            staged.version(res_ptr->version());
+            staged.keep_alive(res_ptr->keep_alive());
+            // A handler that owns its status (System One: 422 {"detail": ...}) wraps its reply as
+            // {"__http_status": code, "__http_body": body}.
+            if (response_data.is_object() && response_data.contains("__http_status")) {
+                staged.result(static_cast<http::status>(response_data["__http_status"].get<int>()));
+                staged.body() = flm::error_model::dump_json(response_data["__http_body"]);
+                staged.set(http::field::content_type, "application/json");
+                staged.prepare_payload();
+            }
+            else if (const auto err = flm::error_model::extract_error(response_data)) {
+                apply_error_response(staged, route_proto, *err);
+            }
+            else if (response_data.is_string()) {
+                // A plain-text body: the text, srt and vtt transcription formats.
+                staged.result(http::status::ok);
+                staged.body() = response_data.get<std::string>();
+                staged.set(http::field::content_type, "text/plain; charset=utf-8");
+                staged.prepare_payload();
+            }
+            else {
+                staged.result(http::status::ok);
+                staged.body() = flm::error_model::dump_json(response_data);
+                staged.set(http::field::content_type, "application/json");
+                staged.prepare_payload();
+            }
+            if (session && !session->try_begin_response()) {
+                cancellation_token->complete();
+                unregister_active_request(request_id);
+                return;
+            }
+            *res_ptr = std::move(staged);
             cancellation_token->complete();
             unregister_active_request(request_id);
-
-            if (needs_npu) {
-                this->process_next_npu_request();
-            }
 
             if (is_deferred && session) {
                 session->write_response_from_callback();
@@ -769,49 +960,52 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             }
             if (is_final) {
                 unregister_active_request(request_id);
+            }
+        };
 
-                if (needs_npu) {
-                    this->process_next_npu_request();
-                }
+        auto finish_with_error = [&](const flm::error_model::ErrorValue& err) {
+            cancellation_token->complete();
+            unregister_active_request(request_id);
+            if (session && session->is_streaming()) {
+                session->abort_open_stream(route_proto, err);
+                return;
+            }
+            if (session && !session->try_begin_response()) {
+                return;
+            }
+            apply_error_response(res_ref, route_proto, err);
+            if (is_deferred && session) {
+                session->write_response_from_callback();
             }
         };
 
         try {
             it->second(req_ref, send_response, send_streaming_response, session, cancellation_token);
         }
+        catch (const json::parse_error& e) {
+            // A route that parses the body itself (any Content-Type) got a malformed one: 400.
+            // A parse error on anything else (model output, a file) stays a 500.
+            const bool bad_body = !json::accept(req_ref.body());
+            finish_with_error(bad_body
+                ? flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid JSON: " + json_log::what(e)}
+                : flm::error_model::ErrorValue{500, "server_error", std::string("Handler exception: ") + e.what()});
+        }
+        catch (const ModelRequestError& e) {
+            flm::error_model::ErrorValue err;
+            err.status = e.http_code();
+            err.type = flm::error_model::normalize_type(e.type(), e.http_code());
+            err.message = e.what();
+            err.param = e.param();
+            err.session_cleared = e.session_cleared();
+            finish_with_error(err);
+        }
         catch (const std::exception& e) {
-            cancellation_token->complete();
-            unregister_active_request(request_id);
-
-            res_ref.result(http::status::internal_server_error);
-            res_ref.body() = json{ {"error", std::string("Handler exception: ") + e.what()} }.dump();
-            res_ref.set(http::field::content_type, "application/json");
-            res_ref.prepare_payload();
-
-            if (needs_npu) {
-                this->process_next_npu_request();
-            }
-
-            if (is_deferred && session) {
-                session->write_response_from_callback();
-            }
+            auto err = flm::error_model::exception_error(e);
+            if (err.status == 500) err.message = "Handler exception: " + err.message;
+            finish_with_error(err);
         }
         catch (...) {
-            cancellation_token->complete();
-            unregister_active_request(request_id);
-
-            res_ref.result(http::status::internal_server_error);
-            res_ref.body() = json{ {"error", "Unknown handler exception"} }.dump();
-            res_ref.set(http::field::content_type, "application/json");
-            res_ref.prepare_payload();
-
-            if (needs_npu) {
-                this->process_next_npu_request();
-            }
-
-            if (is_deferred && session) {
-                session->write_response_from_callback();
-            }
+            finish_with_error(flm::error_model::ErrorValue{500, "server_error", "Unknown handler exception"});
         }
     }; // --- End of process_task lambda ---
 
@@ -823,36 +1017,30 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         return false;
     }
 
-    if (NPUAccessManager::try_acquire_npu_access()) {
-        if (needs_npu) {
-            header_print("🟢 ", "NPU Locked!");
-        }
+    const auto admission = npu_request_coordinator_.admit([this, process_task]() { process_task(true); },
+                                                          [] { return AcceleratorAccessManager::try_acquire_npu_access(); });
+    if (admission == AcceleratorRequestCoordinator::Admission::run_now) {
+        header_print("🟢 ", "Accelerator locked");
         process_task(false); //  return false
         return false;
     }
 
-    //const int NPU_QUEUE_LIMIT = 10;
-    std::lock_guard<std::mutex> lock(npu_queue_mutex_);
-
-    if (npu_request_queue_.size() >= max_npu_queue_) {
-        res.result(http::status::service_unavailable);
-        res.body() = json{
-            {"error", "NPU is in use and request queue is full (limit: " + std::to_string(max_npu_queue_) + "). Please try again later."}
-        }.dump();
-        res.set(http::field::content_type, "application/json");
-        res.prepare_payload();
-        header_print("🚫 ", "NPU busy and queue full, request denied: " + key);
+    if (admission == AcceleratorRequestCoordinator::Admission::queue_full) {
+        apply_error_response(res, route_proto, flm::error_model::ErrorValue{
+            503,
+            "service_unavailable_error",
+            "NPU is in use and request queue is full (limit: " +
+                std::to_string(npu_request_coordinator_.capacity()) +
+                "). Please try again later."
+        });
+        header_print("🚫 ", "Accelerator busy and queue full, request denied: " + key);
         return false;
     }
-    else {
-        // Create a new lambda to bind process_task(true)
-        npu_request_queue_.push([this, process_task]() {
-            process_task(true);
-            });
-        header_print("🕒 ", "NPU busy, request queued (" + std::to_string(npu_request_queue_.size()) + "/" + std::to_string(max_npu_queue_) + "): " + key);
 
-        return true;
-    }
+    header_print("🕒 ", "Accelerator busy, request queued (" +
+        std::to_string(npu_request_coordinator_.size()) + "/" +
+        std::to_string(npu_request_coordinator_.capacity()) + "): " + key);
+    return true;
 }
 
 ///@brief create lm server
@@ -861,9 +1049,11 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 ///@param default_tag the default tag
 ///@param port the port
 ///@return the server
-std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args) {
+std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
+                                            flm_rt::device* npu_device) {
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
-    auto rest_handler = std::make_shared<RestHandler>(models, downloader, args);
+    server->set_cors_origins(args.cors_origins);
+    auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
     
     // Register Ollama-compatible routes
     server->register_handler("POST", "/api/show",
@@ -925,7 +1115,8 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
             }
-            rest_handler->handle_embeddings(request_json, send_response, send_streaming_response);
+            rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+                    [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
     
     server->register_handler("GET", "/api/tags",
@@ -956,9 +1147,9 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
            std::shared_ptr<HttpSession> session,
            std::shared_ptr<CancellationToken> cancellation_token) {
             json response = {
-                {"npu_available", NPUAccessManager::is_npu_available()},
-                {"active_requests", NPUAccessManager::get_active_npu_requests()},
-                {"message", NPUAccessManager::is_npu_available() ? "NPU is available" : "NPU is currently in use"}
+                {"npu_available", AcceleratorAccessManager::is_npu_available()},
+                {"active_requests", AcceleratorAccessManager::get_active_npu_requests()},
+                {"message", AcceleratorAccessManager::is_npu_available() ? "NPU is available" : "NPU is currently in use"}
             };
             send_response(response);
         });
@@ -977,6 +1168,20 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             rest_handler->handle_pull(request_json, send_response, send_streaming_response);
         });
     
+    server->register_handler("GET", "/v1/flm/devices",
+        [read = device_load::make_reader(), host = server.get()](const auto&, auto send, auto, auto, auto) {
+            const auto sample = read();
+            const auto row = [](const char* kind, const device_load::Device& d) -> json {
+                return {{"device", kind}, {"name", d.name}, {"utilization_percent", d.usage.total},
+                        {"own_utilization_percent", d.usage.own}, {"memory_shared_bytes", d.shared},
+                        {"memory_dedicated_bytes", d.dedicated}};
+            };
+            const auto [busy, queued] = host->accelerator_status();
+            send(json{{"devices", {row("npu", sample.npu), row("gpu", sample.gpu)}},
+                      {"system_memory_available_bytes", sample.available}, {"sampled_at", sample.sampled_at},
+                      {"server", {{"accelerator_busy", busy}, {"queued_requests", queued}}}});
+        });
+
     // Add OpenAI endpoints
     server->register_handler("GET", "/v1/version",
         [rest_handler](const http::request<http::string_body>& req,
@@ -1008,7 +1213,30 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
                 }
-                rest_handler->handle_embeddings(request_json, send_response, send_streaming_response);
+                rest_handler->handle_embeddings(request_json, send_response, send_streaming_response,
+                    [&] { return cancellation_token && cancellation_token->cancelled(); });
+        });
+
+    // System One decisions (d3:lite via --decision); /v1/decisions is the alias vLLM Semantic
+    // Router also accepts. The handler parses the raw body itself.
+    for (const char* path : {"/v1/systemone", "/v1/decisions"}) {
+        server->register_handler("POST", path,
+            [rest_handler](const http::request<http::string_body>& req,
+                std::function<void(const json&)> send_response,
+                std::function<void(const json&, bool)> send_streaming_response,
+                std::shared_ptr<HttpSession> session,
+                std::shared_ptr<CancellationToken> cancellation_token) {
+                    rest_handler->handle_systemone(req.body(), send_response);
+            });
+    }
+
+    server->register_handler("GET", "/v1/systemone/models",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                rest_handler->handle_systemone_models(send_response);
         });
 
     server->register_handler("POST", "/v1/chat/completions",
@@ -1024,16 +1252,36 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             rest_handler->handle_openai_chat_completion(request_json, send_response, send_streaming_response, cancellation_token);
         });
     
+    server->register_handler("POST", "/v1/responses",
+        [rest_handler](const http::request<http::string_body>& req, auto send_response,
+                       auto send_streaming_response, std::shared_ptr<HttpSession>, auto cancellation_token) {
+            rest_handler->handle_openai_responses(json::parse(req.body()), std::move(send_response),
+                                                 std::move(send_streaming_response), std::move(cancellation_token));
+        });
+
     server->register_handler("POST", "/v1/audio/transcriptions",
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
             std::shared_ptr<HttpSession> session,
             std::shared_ptr<CancellationToken> cancellation_token) {
-                std::map<std::string, MultipartPart> parts = parse_multipart(req);
+                std::map<std::string, MultipartPart> parts;
+                try {
+                    parts = parse_multipart(req);
+                } catch (const std::exception& e) {   // not a multipart/form-data body: the client's mistake, not a server error
+                    send_response(flm::error_model::make_error(
+                        400, std::string("the request must be multipart/form-data with a \"file\" field: ") + e.what()));
+                    return;
+                }
                 json request_json;
                 request_json["model"] = parts["model"].content;
                 request_json["file"] = parts["file"].content;
+                for (const char* field : {"language", "prompt", "response_format", "stream", "chunk_size_ms", "lookahead_ms", "unfixed_token_num"}) {
+                    auto it = parts.find(field);
+                    if (it != parts.end()) {
+                        request_json[field] = it->second.content;
+                    }
+                }
                 rest_handler->handle_openai_audio_transcriptions(request_json, send_response, send_streaming_response, cancellation_token);
         });
 
@@ -1070,8 +1318,12 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 return;
             }
             
-            std::string request_id = request_json["request_id"];
-            
+            if (auto bad = flm::http_guard::validate_cancel_request_id(request_json)) {
+                send_response(*bad);
+                return;
+            }
+            const std::string request_id = request_json.at("request_id").get<std::string>();
+
             // Try to cancel the request
             bool cancelled = server_ptr->cancel_request(request_id);
             
