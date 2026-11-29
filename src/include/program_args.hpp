@@ -8,6 +8,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 struct program_args_t {
     // common commands
@@ -17,12 +18,32 @@ struct program_args_t {
     bool preemption = false;
     bool asr = false;
     bool embed = false;
+    std::string asr_tag = "whisper-v3:turbo";   // ASR model to load when asr is set (-a <tag>)
+    std::string embed_tag = "embed-gemma:300m"; // embedding model to load when embed is set (-e <tag>)
+    std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
     bool json_output = false;
     int ctx_length = -1; // let model decide
+     std::string backend = ""; // let the catalog decide; see AutoModel/model_backend.hpp
+     int kv_cache_bits = 0; // core backend: 8 or 16; 0 leaves it to FLM_KV_CACHE_BITS, else 16
+    std::vector<std::string> model_extensions; // explicit manifests, in load order
+    std::string model_dir; // --model-dir: run the model package in this folder instead of a catalog model
+    std::string family;    // --family: details.family of that package (which frontend runs it)
+    std::string think;     // --think on|off with --model-dir; empty reads the chat template
+    std::string tools;     // --tools on|off with --model-dir; empty reads the chat template
+    int think_mode = -1;   // set from think: -1 read the chat template, 0 off, 1 on
+    int tools_mode = -1;   // set from tools: -1 read the chat template, 0 off, 1 on
     int prefill_chunk_len = -1; // let model decide
+    std::string xclbin_folder; // --xclbin-folder: with an NPU --model-dir, the shipped model whose kernels it runs on
+    int prefix_cache_mb = -1;   // host memory (MiB) for saved prompt snapshots; -1 = the model's default
+    int prefix_slots = -1;      // how many prompt snapshots to keep; -1 = the model's default, 0 = off
+    int max_raw_frames = 128;   // serve: most raw RGB8 frames (image_raw) one request may carry
+    std::string raw_path_dir;   // serve: directory image_raw may read frame files from; empty = off
+    int max_raw_mb = 128;       // serve: most MiB of raw RGB8 pixels one request may carry
+    int prefix_min_gain = -1;   // tokens a new end snapshot must add over a saved one covering its prompt; -1 = default (128), 0 = no minimum
 
     // handling input file
     std::string input_file_name = "";
+    int iterations = 2;
 
     // specific commands
     int img_pre_resize = 3;
@@ -32,13 +53,19 @@ struct program_args_t {
 
     // for pull command
     bool force_redownload = false;
+    bool dry_run = false;
     
+    // for download related command
+    bool modelscope = false;
+
     // for serve command
     std::string host = "127.0.0.1";
     size_t max_socket_connections = 10;
     size_t max_npu_queue = 10;
     int port = -1; // default port
-    bool cors = false;
+    bool cors = true;  // same default as the --cors option
+    // --cors-origins: origins allowed besides the local ones (comma-separated; "*" = any)
+    std::string cors_origins;
     bool sub_process_mode = false;
     
     program_args_t() {}
