@@ -13,29 +13,24 @@
 #include <algorithm>
 #include <numeric>
 audio_data_t Gemma4e::load_audio_base64(const std::string &base64_str, int resample_rate, MonoDownmixMode downmix) {
-    audio_data_t empty_result;
+    if (resample_rate <= 0) throw std::runtime_error("Invalid model audio sample rate");
     audio_data_t result;
-    // Decode base64 to raw bytes
-    std::string audio_bytes = base64::from_base64(base64_str);
+    std::string audio_bytes;
+    try {
+        audio_bytes = base64::from_base64(base64_str);
+    } catch (const std::runtime_error&) {
+        throw ModelRequestError(400, false, "The audio data is not valid base64");
+    }
     if (!audio_reader_.load_audio_from_memory(reinterpret_cast<const uint8_t*>(audio_bytes.data()), audio_bytes.size(), result, resample_rate, downmix)) {
-        std::cerr << "Failed to load audio from base64 string" << std::endl;
-        exit(-1);
-        //return empty_result;
+        throw ModelRequestError(400, false, "The audio data could not be decoded for this model");
     }
     return result;
 }
 
-
-
-
 audio_data_t Gemma4e::load_audio(const std::string &filename, int resample_rate, MonoDownmixMode downmix) {
-    audio_data_t empty_result;
     audio_data_t result;
-    
     if (!audio_reader_.load_audio(filename, result, resample_rate, downmix)) {
-        std::cerr << "Failed to load audio: " << filename << std::endl;
-        exit(-1);
-        //return empty_result;
+        throw std::runtime_error("Failed to load audio file: " + filename);
     }
     return result;
 }
@@ -116,7 +111,7 @@ void Gemma4e::extract_spectrogram(std::vector<audio_data_t>& audio_inputs, gemma
     std::vector<float> mel_filters = audioproc::mel_filter_bank_optimized(
         num_frequency_bins, feature_size,
         min_frequency, max_frequency,
-        sampling_rate, /*apply_slaney_norm=*/false);
+        sampling_rate, /*apply_slaney_norm=*/false, false);
 
     // ------- waveform = audio_input.samples (mono, 1D) -------
     // The Python code works on [B, T]. We handle B=1 (single waveform).
@@ -142,7 +137,7 @@ void Gemma4e::extract_spectrogram(std::vector<audio_data_t>& audio_inputs, gemma
     // Then multiply by window: frames[n] = waveform_frame[n] * window[n]
     //
     // Fused unfold + drop-last + window multiply (AVX512 when available).
-    std::vector<float> windowed_frames(num_frames_out * frame_length);
+    std::vector<float> windowed_frames(static_cast<size_t>(num_frames_out) * frame_length);
     audioproc::apply_window_frames_optimized(
         waveform.data(),
         window.data(),
@@ -154,7 +149,7 @@ void Gemma4e::extract_spectrogram(std::vector<audio_data_t>& audio_inputs, gemma
     // ------- stft = np.fft.rfft(frames, n=fft_length, axis=-1) -------
     // ------- magnitude_spec = np.abs(stft)                     -------
     // rfft_magnitude_batch does both: rfft + abs
-    std::vector<float> magnitude_spec(num_frames_out * num_frequency_bins);
+    std::vector<float> magnitude_spec(static_cast<size_t>(num_frames_out) * num_frequency_bins);
     audioproc::rfft_magnitude_batch_optimized(
         windowed_frames.data(),
         magnitude_spec.data(),
@@ -166,7 +161,7 @@ void Gemma4e::extract_spectrogram(std::vector<audio_data_t>& audio_inputs, gemma
     // magnitude_spec: [num_frames_out x num_frequency_bins]
     // mel_filters:    [num_frequency_bins x feature_size]
     // out:            [num_frames_out x feature_size]
-    std::vector<float> mel_spec(num_frames_out * feature_size);
+    std::vector<float> mel_spec(static_cast<size_t>(num_frames_out) * feature_size);
     audioproc::mel_spectrogram_optimized(
         magnitude_spec.data(),
         mel_filters.data(),
@@ -176,20 +171,20 @@ void Gemma4e::extract_spectrogram(std::vector<audio_data_t>& audio_inputs, gemma
         feature_size);
 
     // ------- log_mel_spec = np.log(mel_spec + self.mel_floor) -------
-    std::vector<float> log_mel_spec(num_frames_out * feature_size);
+    std::vector<float> log_mel_spec(static_cast<size_t>(num_frames_out) * feature_size);
     audioproc::log_mel_floor_optimized(
         mel_spec.data(),
         log_mel_spec.data(),
-        num_frames_out * feature_size,
+        static_cast<size_t>(num_frames_out) * feature_size,
         mel_floor);
 
     // ------- per_bin_mean / per_bin_stddev normalization (skipped if None) -------
     // per_bin_mean and per_bin_stddev are None by default, skip for now.
 
     // ------- Store results into audio_payload (float -> bf16) -------
-    const int total_bins = num_frames_out * feature_size;
+    const size_t total_bins = static_cast<size_t>(num_frames_out) * feature_size;
     std::vector<bf16> log_mel_spec_bf16(total_bins);
-    for (int i = 0; i < total_bins; i++) {
+    for (size_t i = 0; i < total_bins; i++) {
         log_mel_spec_bf16[i] = static_cast<bf16>(log_mel_spec[i]);
     }
     audio_payload.mel_spectrograms[audio_idx] = std::move(log_mel_spec_bf16);

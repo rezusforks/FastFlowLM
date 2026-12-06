@@ -1,5 +1,5 @@
 /*
-*  Copyright (c) 2025 by Contributors
+*  Copyright (c) 2026 Advanced Micro Devices, Inc.
 *  \file runner.cpp
 *  \brief Runner implementation for interactive model execution
 *  \author FastFlowLM Team
@@ -7,7 +7,9 @@
 *  \version 0.9.21
 */
 #include "runner.hpp"
+#include "model_loader.hpp"
 #include "harmony_filter.hpp"
+#include "inkling_filter.hpp"
 #ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #endif
@@ -18,6 +20,8 @@
 #include <iomanip>
 #include <fstream>
 #include <algorithm>
+#include <thread>
+#include <chrono>
 
 /// \brief Command map for command line input
 std::map<std::string, runner_cmd_t> cmd_map = {
@@ -36,10 +40,12 @@ std::map<std::string, runner_cmd_t> cmd_map = {
 /// \param supported_models - the list of supported models
 /// \param downloader - the downloader for the models
 /// \param tag - the tag of the model to load
-Runner::Runner(model_list& supported_models, ModelDownloader& downloader, program_args_t& args)
-    : supported_models(supported_models), downloader(downloader), tag(args.model_tag), asr(args.asr), embed(args.embed), img_pre_resize(args.img_pre_resize), preemption(args.preemption) {
-
-    this->npu_device_inst = xrt::device(0);
+Runner::Runner(model_list& supported_models, ModelDownloader& downloader, program_args_t& args,
+               flm_rt::device* npu_device)
+    : tag(args.model_tag), modelscope(args.modelscope), asr(args.asr), asr_tag(args.asr_tag),
+      embed(args.embed), supported_models(supported_models), downloader(downloader),
+      npu_device_inst(npu_device), power_mode(args.power_mode), preemption(args.preemption),
+      backend(args.backend), img_pre_resize(args.img_pre_resize) {
 
     if (args.ctx_length != -1) {
         this->ctx_length = args.ctx_length >= 512 ? args.ctx_length : 512;
@@ -51,20 +57,24 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
     if (this->auto_chat_engine != nullptr) {
         this->auto_chat_engine.reset();
     }
-    std::pair<std::string, std::unique_ptr<AutoModel>> auto_model = get_auto_model(this->tag, this->supported_models, &this->npu_device_inst);
-    this->auto_chat_engine = std::move(auto_model.second);
-    
-    this->tag = auto_model.first;
-
-    if (!this->downloader.is_model_downloaded(this->tag)) {
-        this->downloader.pull_model(this->tag);
+    try {
+        auto auto_model = get_auto_model(this->tag, this->supported_models,
+            this->npu_device_inst, this->downloader, this->modelscope, this->backend, this->power_mode);
+        this->tag = auto_model.first;
+        this->auto_chat_engine = std::move(auto_model.second);
+    }
+    catch (const std::exception& e) {
+        header_print("ERROR", "Failed to load model: " + std::string(e.what()));
+        exit(EXIT_FAILURE);
     }
     auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
     this->asr_supported = model_info.contains("asr") && model_info["asr"];
     // header_print("ASR", asr_supported);
     this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
     try {
-        this->auto_chat_engine->load_model(this->supported_models.get_model_path(new_tag), model_info, this->ctx_length, this->preemption);
+        const auto load_started = std::chrono::steady_clock::now();
+        this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info, this->ctx_length, this->preemption, this->backend);
+        report_load_time(load_started);
     }
     catch (const std::exception& e) {
         header_print("ERROR", "Failed to load model: " + std::string(e.what()));
@@ -87,7 +97,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
 
 
     if (this->embed) {
-        header_print("Warning", "Embed model not supported in CLI; Use 'flm serve -e 1'");
+        header_print("Warning", "Embed model not supported in CLI; Use 'flm serve -e <model tag>'");
     }
 
     header_print("FLM", "Loading model: " << this->tag);
@@ -97,19 +107,28 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
         // check if multi-modal model with ASR support is loaded, if not, load the default whisper model for ASR
         if (!asr_supported) 
         {
-            header_print("FLM", "The loaded model does not support ASR. Loading default Whisper model for ASR...");
-            std::string whisper_tag = "whisper-v3:turbo";
-            if (!this->downloader.is_model_downloaded(whisper_tag)) {
-                this->downloader.pull_model(whisper_tag);
+            header_print("FLM", "The loaded model does not support ASR. Loading ASR model " + this->asr_tag + "...");
+            std::string whisper_tag = this->asr_tag;
+            switch (this->downloader.is_model_downloaded(whisper_tag)) {
+                case ModelDownloader::ModelStatus::Ready:
+                    break;
+                case ModelDownloader::ModelStatus::Outdated:
+                case ModelDownloader::ModelStatus::Missing:
+                    this->downloader.pull_model(whisper_tag, this->modelscope);
+                    break;
+                case ModelDownloader::ModelStatus::Incompatible:
+                    header_print("ERROR", "Whisper is incompatible with this version of FastFlowLM, skipping... ");
+                    return;
             }
-            this->whisper_engine = std::make_unique<Whisper>(&this->npu_device_inst);
+            auto* device = utils::require_npu_device(npu_device_inst, power_mode);
+            this->whisper_engine = std::make_unique<Whisper>(device);
             auto [new_whisper_tag, whisper_model_info] = this->supported_models.get_model_info(whisper_tag);
             std::string whisper_model_path = this->supported_models.get_model_path(new_whisper_tag);
             try {
                 this->whisper_engine->load_model(whisper_model_path, whisper_model_info, this->preemption);
             }
             catch (const std::exception& e) {
-                header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
+                header_print("WARNING", "Failed to load ASR model: " + std::string(e.what()));
                 exit(EXIT_FAILURE);
             }
         }
@@ -204,13 +223,13 @@ void Runner::run() {
                 std::cout << "Models:" << std::endl;
                 nlohmann::json models = supported_models.get_all_models();
                 for (const auto& model : models["models"]) {
-                    bool is_present = downloader.is_model_downloaded(model["name"].get<std::string>());
-                    std::cout << "  - " << model["name"].get<std::string>();
-                    if (is_present){
-                        std::cout << " ✅";
-                    }
-                    else{
-                        std::cout << " ⏬";
+                    std::string name = model["name"].get<std::string>();
+                    std::cout << "  - " << name;
+                    switch (downloader.is_model_downloaded(name)) {
+                        case ModelDownloader::ModelStatus::Ready:        std::cout << " ✅"; break;
+                        case ModelDownloader::ModelStatus::Missing:      std::cout << " ⏬"; break;
+                        case ModelDownloader::ModelStatus::Outdated:     std::cout << " ⚠️"; break;
+                        case ModelDownloader::ModelStatus::Incompatible: std::cout << " ⚠️"; break;
                     }
                     std::cout << std::endl;
                 }
@@ -241,7 +260,7 @@ void Runner::run() {
             }
             else if (first_token == "/pull") {
                 std::string model_name = input_list[1];
-                this->downloader.pull_model(model_name);
+                this->downloader.pull_model(model_name, this->modelscope);
             }
         } else {
             // This is a regular message, not a command
@@ -341,6 +360,8 @@ void Runner::run() {
             chat_meta_info_t meta_info;
             meta_info.max_prefill_len = this->prefill_chunk_len;
             uniformed_input.prompt = input;
+            uniformed_input.requested_max_new_tokens =
+                normalize_requested_max_new_tokens(this->generate_limit);
             
             this->auto_chat_engine->start_total_timer();
             
@@ -365,6 +386,16 @@ void Runner::run() {
                 cli_harmony_filter harmony_filter_ostream(std::cout);
                 try {
                     this->auto_chat_engine->generate(meta_info, this->generate_limit, harmony_filter_ostream);
+                }
+                catch (const std::exception& e) {
+                    header_print("ERROR", "Generation error: " + std::string(e.what()));
+                    this->auto_chat_engine->clear_context();
+                    continue;
+                }
+            } else if (this->auto_chat_engine->get_current_model() == "Inkling2") {
+                cli_inkling_filter inkling_filter_ostream(base_ostream);
+                try {
+                    this->auto_chat_engine->generate(meta_info, this->generate_limit, inkling_filter_ostream);
                 }
                 catch (const std::exception& e) {
                     header_print("ERROR", "Generation error: " + std::string(e.what()));
@@ -406,26 +437,32 @@ void Runner::cmd_status(std::vector<std::string>& input_list) {
 /// \brief Load a model
 /// \param input_list, std::vector<std::string>
 void Runner::cmd_load(std::vector<std::string>& input_list) {
-    std::string model_name = input_list[1];
-
-    std::pair<std::string, std::unique_ptr<AutoModel>> auto_model = get_auto_model(model_name, this->supported_models, &this->npu_device_inst);
-    model_name = auto_model.first;
+    std::string model_name;
+    try {
+        auto plan = resolve_model_load(input_list[1], supported_models, backend);
+        plan.prepare_device(npu_device_inst, power_mode);
+        model_name = std::move(plan.tag);
+    }
+    catch (const std::exception& e) {
+        header_print("ERROR", e.what());
+        return;
+    }
 
     if (model_name != this->tag) {
         this->tag = model_name;
 
-        if (!this->downloader.is_model_downloaded(this->tag)) {
-            this->downloader.pull_model(this->tag);
-        }
         auto_chat_engine.reset();
         if(model_name=="gpt-oss:20b")
             std::this_thread::sleep_for(std::chrono::milliseconds(2800));
-        this->auto_chat_engine = std::move(auto_model.second);
-
-        auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
-        this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
         try {
-            this->auto_chat_engine->load_model(this->supported_models.get_model_path(new_tag), model_info, this->ctx_length, this->preemption);
+            auto auto_model = get_auto_model(this->tag, this->supported_models,
+                this->npu_device_inst, this->downloader, this->modelscope, this->backend, this->power_mode);
+            this->auto_chat_engine = std::move(auto_model.second);
+            auto [new_tag, model_info] = this->supported_models.get_model_info(this->tag);
+            this->auto_chat_engine->configure_parameter("img_pre_resize", this->img_pre_resize);
+            const auto load_started = std::chrono::steady_clock::now();
+            this->auto_chat_engine->load_model(this->supported_models.get_load_path(new_tag), model_info, this->ctx_length, this->preemption, this->backend);
+            report_load_time(load_started);
         }
         catch (const std::exception& e) {
             header_print("ERROR", "Failed to load model: " + std::string(e.what()));
@@ -472,7 +509,12 @@ void Runner::cmd_save(std::vector<std::string>& input_list) {
     // save file to history_hh_mm_mm_dd_yyyy.txt
     // 1) get current date
     std::time_t t = std::time(nullptr);
-    std::tm tm = *std::localtime(&t);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
 
     std::ostringstream date_ss;
     date_ss << std::setw(2) << std::setfill('0') << tm.tm_hour
@@ -525,7 +567,7 @@ void Runner::cmd_set(std::vector<std::string>& input_list) {
         std::cout << "  /set sys-msg [value] - set the system message" << std::endl;
         std::cout << "  /set ctx-len [value] - set the max context length" << std::endl;
         std::cout << "  /set gen-lim [value] - Limit tokens generated per round" << std::endl;
-        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS only, default = medium)" << std::endl;
+        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS, default = medium; Qwen4 also takes none and xhigh, default = high)" << std::endl;
         return;
     }
     
@@ -589,10 +631,11 @@ void Runner::cmd_set(std::vector<std::string>& input_list) {
         
     }
     else if (set_context == "r-eff"){
-        if (this->auto_chat_engine->get_current_model() == "gpt-oss")
+        if (this->auto_chat_engine->get_current_model() == "gpt-oss" ||
+            this->auto_chat_engine->get_current_model() == "Qwen4")
             this->auto_chat_engine->configure_parameter("reasoning_effort", set_value);
         else
-            header_print("WARNING", "Reasoning effort only support for gpt-oss");
+            header_print("WARNING", "Reasoning effort only support for gpt-oss and Qwen4");
     }
     else{
         std::cout << "Invalid context: " << set_context << std::endl;
@@ -607,7 +650,7 @@ void Runner::cmd_set(std::vector<std::string>& input_list) {
         std::cout << "  /set pres-pen [value] - set the presence penalty" << std::endl;
         std::cout << "  /set sys-msg [value] - set the system message" << std::endl;
         std::cout << "  /set gen-lim [value] - Limit tokens generated per round" << std::endl;
-        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS only, default = medium)" << std::endl;
+        std::cout << "  /set r-eff [low|medium|high] - set the reasoning effort level (GPT-OSS, default = medium; Qwen4 also takes none and xhigh, default = high)" << std::endl;
     }
 }
 
