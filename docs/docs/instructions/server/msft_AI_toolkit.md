@@ -36,13 +36,13 @@ You’ll now see the **AI Toolkit** icon on the sidebar.
 
 ## 🧠 3. Install FastFlowLM & Pull a Model
 
-Download & install FastFlowLM: (../../install.md)
+1. Download & install [FastFlowLM](../../install_win/)
 
 2. Open **PowerShell**
 
 3. Pull a base model:
 
-```shell
+```powershell
 flm pull llama3.2:1b
 ```
 
@@ -88,9 +88,9 @@ Click **Enter**
 
 ## 📡 5. Activate Server Mode with a Model
 
-Open powershell, enter
+Open PowerShell, enter
 
-```shell
+```powershell
 flm serve llama3.2:1b
 ```
 

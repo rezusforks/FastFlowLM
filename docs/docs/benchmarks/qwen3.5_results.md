@@ -2,7 +2,7 @@
 layout: docs
 title: Qwen 3.5
 parent: Benchmarks
-nav_order: 7
+nav_order: 9
 ---
 
 ## ⚡ Performance and Efficiency Benchmarks
@@ -11,6 +11,8 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 
 > **Note:** 
 > - Results are based on FastFlowLM v0.9.38.  
+> - Qwen3.5-4B prefill, decoding and image input are faster from v1.0.15: see [Test System 2](#test-system-2-qwen35-4b-from-v1015) below.  
+> - `qwen3.5-dflash2:4b` (v1.0.15) decodes Qwen3.5-4B with a DFlash 2 draft, 1.37× faster on average and up to 2.5× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash24b-against-qwen354b-tps-greedy-decode) below.  
 > - Under FLM's default NPU power mode (Performance)    
 > - Newer versions may deliver improved performance.
 > - Fine-tuned models show performance comparable to their base models.   
@@ -32,10 +34,10 @@ AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable 
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Qwen3.5-0.8B**    | NPU (FLM)    | 39.2 | 38.0 | 36.3 | 33.1 | 28.1 | 21.6| 
-| **Qwen3.5-2B**    | NPU (FLM)    | 26.8 | 26.2 | 25.4 | 23.7 | 21.3 | 17.0| 
-| **Qwen3.5-4B**    | NPU (FLM)    | 15.0 | 14.6 | 14.2 | 13.3 | 11.8 | 9.6| 
-| **Qwen3.5-9B**    | NPU (FLM)    | 9.3 | 9.2 | 9.0 | 8.5 | 7.8 | 6.9| 
+| **Qwen3.5-0.8B**    | XDNA2    | 44.83 | 43.84 | 40.3 | 36.5 | 30.21 | 22.8| 
+| **Qwen3.5-2B**    | XDNA2    | 28.92 | 28.33 | 27.18 | 25.34 | 22.3 | 17.98| 
+| **Qwen3.5-4B**    | XDNA2    | 15.9 | 15.6 | 15.02 | 14.03 | 12.35 | 9.98| 
+| **Qwen3.5-9B**    | XDNA2    | 9.9 | 9.8 | 9.56 | 9.15 | 8.41 | 7.24| 
 
 ---
 
@@ -43,10 +45,10 @@ AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable 
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Qwen3.5-0.8B**    | NPU (FLM)    | 983 | 1257 | 1471 | 1584 | 1579 | 1447|
-| **Qwen3.5-2B**    | NPU (FLM)    | 803 | 1004 | 1142 | 1223 | 1225 | 1151|
-| **Qwen3.5-4B**    | NPU (FLM)    | 378 | 440 | 479 | 493 | 487 | 450|
-| **Qwen3.5-9B**    | NPU (FLM)    | 284 | 333 | 362 | 379 | 378 | 357|
+| **Qwen3.5-0.8B**    | XDNA2    | 851.21 | 1285.09 | 1744.47 | 2007.97 | 2084.64 | 1912.63|
+| **Qwen3.5-2B**    | XDNA2    | 625.99 | 929.93 | 1198.04 | 1367.84 | 1443.05 | 1381.91|
+| **Qwen3.5-4B**    | XDNA2    | 322.37 | 445.63 | 543.15 | 599.95 | 616.35 | 571.6|
+| **Qwen3.5-9B**    | XDNA2    | 248.76 | 328.1 | 391.6 | 420.5 | 436.25 | 416.65|
 
 ---
 
@@ -58,18 +60,81 @@ Prefill time-to-first-token (TTFT) for Qwen3.5-4B on NPU (FastFlowLM) with diffe
 
 | Model        | HW  | 720p (1280×720) | 1080p (1920×1080) | 
 |--------------|-----------|----------------:|------------------:|
-| Qwen3.5-0.8B  | NPU (FLM) |            1.6 |               2.9 |
-| Qwen3.5-2B  | NPU (FLM) |            2.4 |               4.8 |
-| Qwen3.5-4B  | NPU (FLM) |            3.7 |               7.5 |
-| Qwen3.5-9B  | NPU (FLM) |            4.8 |               9.6 |
+| Qwen3.5-0.8B  | XDNA2 |            1.3 |               2.6 |
+| Qwen3.5-2B  | XDNA2 |            2.1 |               4.6 |
+| Qwen3.5-4B  | XDNA2 |            3.4 |               6.8 |
+| Qwen3.5-9B  | XDNA2 |            4.4 |               9.4 |
 
 **High Resolution Images:**
 
 | Model        | HW  | 2K (2560×1440) | 4K (3840×2160) |
 |--------------|-----------|---------------:|---------------:|
-| Qwen3.5-0.8B  | NPU (FLM) |            5.3 |               15.2 |
-| Qwen3.5-2B  | NPU (FLM) |           9.6 |             30.5 |
-| Qwen3.5-4B  | NPU (FLM) |           14.7 |             41.3 |
-| Qwen3.5-9B  | NPU (FLM) |           18.0 |             50.8 |
+| Qwen3.5-0.8B  | XDNA2 |            5.0 |               13.3 |
+| Qwen3.5-2B  | XDNA2 |           9.1 |             29.1 |
+| Qwen3.5-4B  | XDNA2 |           12.6 |             36.1 |
+| Qwen3.5-9B  | XDNA2 |           16.2 |             47.3 |
 
 > This test uses a short prompt: “Describe this image.”
+
+---
+
+### **Test System 2: Qwen3.5-4B from v1.0.15**
+
+AMD Ryzen™ AI MAX+ 395 (Strix Halo) with 64 GB of system memory, Linux, FLM's default NPU power mode (Performance). Before is the v1.0.14 release package; both columns were measured on this machine, in the same run, in the same way.
+
+From v1.0.15, Qwen3.5-4B runs its prefill matrix multiplications on the bfp16 NPU kernel (up/gate and GLU in one dispatch), the gated delta rule in chunks, and the short convolution, delta rule and attention inside the matrix-multiplication hardware context (control-packet switches instead of context switches). The vision tower runs its attention and patch embedding the same way. The prefill and vision-tower matrix multiplications keep each output block's running sum in bf16 between k slices (the multiply-accumulate itself stays fp32), which gives them up to about twice the throughput (up to ~30 TOPS on the prefill projections). Decoding uses a 4-bit (q4_k) output projection (about half the bytes of the 8-bit one), runs it inside the decoder layers' hardware context, and overlaps the layer weight transfers.
+
+**Decoding Speed (TPS, starting @ different context lengths)**
+
+| **Qwen3.5-4B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|----------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| Before (v1.0.14) | 15.17 | 14.91 | 14.35 | 13.37 | 11.79 | 9.56 |
+| v1.0.15 | 18.81 | 18.38 | 17.59 | 16.12 | 13.93 | 10.89 |
+| Speed-up | 1.24× | 1.23× | 1.23× | 1.21× | 1.18× | 1.14× |
+
+**Prefill Speed (TPS, with different prompt lengths)**
+
+| **Qwen3.5-4B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|----------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| Before (v1.0.14) | 541.81 | 596.31 | 632.61 | 638.93 | 625.82 | 568.74 |
+| v1.0.15 | 1547.27 | 1582.53 | 1533.24 | 1455.11 | 1325.98 | 1066.61 |
+| Speed-up | 2.86× | 2.65× | 2.42× | 2.28× | 2.12× | 1.88× |
+
+A 1k-token prompt now answers in 0.65 s instead of 1.82 s.
+
+**Prefill TTFT with Image Input (Seconds)**
+
+| **Qwen3.5-4B** | 720p (1280×720) | 1080p (1920×1080) | 2K (2560×1440) | 4K (3840×2160) |
+|----------------|----------------:|------------------:|---------------:|---------------:|
+| Before (v1.0.14) | 3.4 | 7.0 | 12.7 | 37.0 |
+| v1.0.15 | 1.7 | 3.9 | 8.1 | 27.8 |
+| Speed-up | 1.94× | 1.80× | 1.57× | 1.33× |
+
+> - Decoding and prefill: `flm bench qwen3.5:4b -c 32768`, mean of 3 runs.
+> - Images: one photo cropped to 16:9 and scaled to each resolution (JPEG), the prompt “Describe this image.”, `flm serve -r 0` (no pre-resize), prefix cache off; streamed time to the first token, median of 5 runs after a warm-up.
+> - The answers do not change beyond quantization noise: top-100 KL divergence against v1.0.14 over 35 prompts (text, multi-turn chat, images), mean 0.018; the bf16 running sums alone add mean 0.0016 against the build before them.
+
+---
+
+### 🚀 DFlash 2 draft: `qwen3.5-dflash2:4b` against `qwen3.5:4b` (TPS, greedy, decode)
+
+Same machine as Test System 2, FLM v1.0.15, NPU power mode Performance. `qwen3.5-dflash2:4b` is Qwen3.5-4B decoded with the [DFlash 2 draft](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2): the draft proposes 7 tokens per step and the NPU checks them in one 8-row pass (about 4 tokens per step on average here). Decoding speed is **prompt-dependent**: predictable text gains the most.
+
+| **Group** | **Prompts** | **`qwen3.5:4b`** | **`qwen3.5-dflash2:4b`** | **Speed-up** |
+|-----------|------------:|-----------------:|-------------------------:|-------------:|
+| Math | 16 | 20.2 | 51.1 | 2.53× |
+| Tool calls | 8 | 20.2 | 42.8 | 2.12× |
+| Reasoning (thinking on) | 6 | 20.2 | 36.9 | 1.83× |
+| Code | 16 | 20.2 | 32.9 | 1.63× |
+| Chat | 14 | 20.2 | 24.1 | 1.19× |
+| Long documents | 7 | 19.0 | 21.8 | 1.14× |
+| Long code | 3 | 19.1 | 21.1 | 1.10× |
+| Translation | 10 | 20.2 | 21.1 | 1.04× |
+| Chinese / Japanese / Korean | 10 | 20.2 | 19.8 | 0.98× |
+| Creative writing | 14 | 20.2 | 19.6 | 0.97× |
+| **All 104 (total tokens / total time)** | **104** | **20.1** | **27.6** | **1.37×** |
+
+> - Up to 256 new tokens per prompt, `temperature 0`, `top_k 1`, no penalties; both tags in the same run.
+> - When a reply turns out to be unpredictable (fewer than 2 tokens per step after 8 steps), the tag decodes it one token at a time, which keeps open writing and CJK text within about 3% of `qwen3.5:4b`.
+> - The prompts here are short (up to 3k tokens). A step costs more as the context grows, so the gain shrinks with it and the 2-token bar rises (2.7 at 8k tokens of context): from 8k to 16k expect about 0.93× to 1.2×. Past about 16k tokens of context the tag decodes one token at a time, at the speed of `qwen3.5:4b`.
+> - The answers do not change beyond near-ties: top-100 KL divergence of the checked rows against one-token decoding, mean 0.0016. With `FLM_DISABLE_SPECULATION=1` the output is bit for bit that of `qwen3.5:4b`.
