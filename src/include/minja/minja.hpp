@@ -655,6 +655,11 @@ struct Location {
     size_t pos;
 };
 
+class TemplateException : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class Expression {
 protected:
     virtual Value do_evaluate(const std::shared_ptr<Context> & context) const = 0;
@@ -669,6 +674,8 @@ public:
     Value evaluate(const std::shared_ptr<Context> & context) const {
         try {
             return do_evaluate(context);
+        } catch (const TemplateException &) {
+            throw;
         } catch (const std::exception & e) {
             std::ostringstream out;
             out << e.what();
@@ -879,6 +886,8 @@ public:
             err << e.what();
             if (location_.source) err << error_location_suffix(*location_.source, location_.pos);
             throw LoopControlException(err.str(), e.control_type);
+        } catch (const TemplateException &) {
+            throw;
         } catch (const std::exception & e) {
             std::ostringstream err;
             err << e.what();
@@ -1351,6 +1360,14 @@ public:
               if (name == "iterable") return l.is_iterable();
               if (name == "sequence") return l.is_array();
               if (name == "defined") return !l.is_null();
+              // Upstream minja (commit 3e4c61c) implements `is defined` but not
+              // its negation, and throws on the test NAME before ever looking at
+              // the value -- so `x is undefined` fails even when x is set.
+              // VariableExpr::do_evaluate returns a null Value for a missing
+              // name, so this is the exact mirror of the line above.
+              // Qwen3.8-27B's chat template opens with
+              // `{%- if enable_thinking is undefined or enable_thinking is true %}`.
+              if (name == "undefined") return l.is_null();
               if (name == "true") return l.to_bool();
               if (name == "false") return !l.to_bool();
               throw std::runtime_error("Unknown type for 'is' operator: " + name);
@@ -1810,7 +1827,20 @@ private:
       if (it == end) return nullptr;
       if (*it == '"' || *it == '\'') {
         auto str = parseString();
-        if (str) return std::make_shared<Value>(*str);
+        if (str) {
+          // Python / Jinja2 implicit concatenation of adjacent string literals:
+          //   "foo " "bar"  ==  "foo bar"
+          std::string result = *str;
+          while (true) {
+            auto mark = it;
+            consumeSpaces();
+            if (it == end || (*it != '"' && *it != '\'')) { it = mark; break; }
+            auto next_str = parseString();
+            if (!next_str) { it = mark; break; }
+            result += *next_str;
+          }
+          return std::make_shared<Value>(result);
+        }
       }
       static std::regex prim_tok(R"(true\b|True\b|false\b|False\b|None\b)");
       auto token = consumeToken(prim_tok);
@@ -2196,7 +2226,10 @@ private:
 
       auto value = parseValue();
 
-      while (it != end && consumeSpaces() && peekSymbols({ "[", "." })) {
+      // Upstream minja parses a call only after the [ and . postfixes, so the result of a
+      // call could not be indexed or called on, and Step-3.5-Flash's chat template, which
+      // writes render_content(message.content).startswith(...), failed to parse.
+      while (it != end && consumeSpaces() && peekSymbols({ "[", ".", "(" })) {
         if (!consumeToken("[").empty()) {
           std::shared_ptr<Expression> index;
           auto slice_loc = get_location();
@@ -2241,14 +2274,12 @@ private:
               auto key = std::make_shared<LiteralExpr>(identifier->location, Value(identifier->get_name()));
               value = std::make_shared<SubscriptExpr>(identifier->location, std::move(value), std::move(key));
             }
+        } else {
+          auto location = get_location();
+          auto callParams = parseCallArgs();
+          value = std::make_shared<CallExpr>(location, std::move(value), std::move(callParams));
         }
         consumeSpaces();
-      }
-
-      if (peekSymbols({ "(" })) {
-        auto location = get_location();
-        auto callParams = parseCallArgs();
-        value = std::make_shared<CallExpr>(location, std::move(value), std::move(callParams));
       }
       return value;
     }
@@ -2727,10 +2758,44 @@ inline std::shared_ptr<Context> Context::builtins() {
   auto globals = Value::object();
 
   globals.set("raise_exception", simple_function("raise_exception", { "message" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
-    throw std::runtime_error(args.at("message").get<std::string>());
+    throw TemplateException(args.at("message").get<std::string>());
   }));
-  globals.set("tojson", simple_function("tojson", { "value", "indent" }, [](const std::shared_ptr<Context> &, Value & args) {
-    return Value(args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true));
+  // Upstream minja takes no ensure_ascii and throws on an argument it does not
+  // know, so `x | tojson(ensure_ascii=False)` failed the whole render.
+  // Step-3.5-Flash's chat template writes it for every tool it lists, and
+  // Laguna-2.1's for every non-string tool call argument. dump() keeps non-ASCII
+  // text as it is, which is ensure_ascii=False; ensure_ascii=True escapes it as
+  // json.dumps does, \uXXXX with surrogate pairs past U+FFFF.
+  globals.set("tojson", simple_function("tojson", { "value", "indent", "ensure_ascii" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto text = args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true);
+    if (!args.get<bool>("ensure_ascii", false)) {
+      return Value(text);
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    auto escape = [&](uint32_t unit) {
+      out += "\\u";
+      for (int shift = 12; shift >= 0; shift -= 4) out += hex[(unit >> shift) & 0xF];
+    };
+    for (size_t i = 0; i < text.size();) {
+      const auto lead = static_cast<unsigned char>(text[i]);
+      if (lead < 0x80) {
+        out += text[i++];
+        continue;
+      }
+      const size_t len = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+      uint32_t code = lead & (0x7F >> len);
+      for (size_t k = 1; k < len && i + k < text.size(); ++k) code = (code << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+      i += len;
+      if (code >= 0x10000) {
+        code -= 0x10000;
+        escape(0xD800 + (code >> 10));
+        escape(0xDC00 + (code & 0x3FF));
+      } else {
+        escape(code);
+      }
+    }
+    return Value(out);
   }));
   globals.set("items", simple_function("items", { "object" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto items = Value::array();
