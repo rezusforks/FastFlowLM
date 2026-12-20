@@ -1,0 +1,140 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Dev-kit engines (Linux)
+description: >
+  Builds the dev kit's engine libraries (flm-dev-kit/FLM_DLL) for Linux against
+  one runtime and uploads them as devkit-libs-lin-<runtime>. Needs the
+  repository checked out first. xrt runs build.sh with g++-13 and the
+  distribution's libxrt-dev, so the job must run in the build-environment
+  container (ghcr.io/rocm/fastflowlm/build-environment:ubuntu24.04, which needs
+  packages: read to pull). hrx runs build_manylinux.sh, which starts the
+  pinned manylinux_2_28 container itself, so the job must run on the host of
+  a runner with Docker (ubuntu-latest), not in a container. Both need only
+  contents: read otherwise.
+
+inputs:
+  runtime:
+    description: xrt or hrx.
+    required: true
+  engines:
+    description: >
+      Engines to build after the priority units (flm-dev-kit/FLM_DLL/detail
+      directory names, comma-separated), or "all".
+    required: false
+    default: all
+  shard:
+    description: >
+      Empty: this job is the whole build, uploads devkit-libs-lin-<runtime>
+      and checks the set. A number n: shard n of a build split by
+      devkit_engine_shards.py; it uploads devkit-engine-shard-lin-<runtime>-<n>
+      for devkit-build-lib-assemble, which checks the merged set.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check inputs
+      shell: bash
+      env:
+        RUNTIME: ${{ inputs.runtime }}
+        ENGINES: ${{ inputs.engines || 'all' }}
+        SHARD: ${{ inputs.shard }}
+      run: |
+        case "${RUNTIME}" in
+          xrt|hrx) ;;
+          *)
+            echo "::error::runtime must be xrt or hrx, not '${RUNTIME}'."
+            exit 1
+            ;;
+        esac
+        if ! printf '%s' "${ENGINES}" | grep -Eq '^[A-Za-z0-9_, ]+$'; then
+          echo "::error::engines must be detail/ directory names separated by commas, or all."
+          exit 1
+        fi
+        # Not through grep: an empty shard is no input line, which grep never matches.
+        if [[ ! "${SHARD}" =~ ^([1-9][0-9]?)?$ ]]; then
+          echo "::error::shard must be empty or a shard number."
+          exit 1
+        fi
+
+    # The container has libxrt-dev (headers in /usr/include/xrt), not
+    # /opt/xilinx/xrt; flags.mk would pick /usr by itself, XRT_ROOT says so.
+    - name: Build engines (XRT)
+      if: inputs.runtime == 'xrt'
+      shell: bash
+      working-directory: flm-dev-kit/FLM_DLL
+      env:
+        FLM_ENGINES: ${{ inputs.engines || 'all' }}
+        XRT_ROOT: /usr
+      run: |
+        set -euo pipefail
+        g++-13 --version | head -1
+        test -f /usr/include/xrt/xrt_bo.h
+        bash build.sh
+
+    # The same key and path as lin-build's, so either job's download serves
+    # both. Of a build split into shards, only shard 1 saves it on a miss:
+    # the others restore only, so the shards never race to save one key.
+    - name: Restore HRX release
+      if: inputs.runtime == 'hrx' && (inputs.shard == '' || inputs.shard == '1')
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: hrx-integration/.hrx-release/*.tar.zst
+        key: hrx-release-linux-${{ hashFiles('hrx-integration/hrx-release.env') }}
+
+    - name: Restore HRX release (restore only)
+      if: inputs.runtime == 'hrx' && inputs.shard != '' && inputs.shard != '1'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: hrx-integration/.hrx-release/*.tar.zst
+        key: hrx-release-linux-${{ hashFiles('hrx-integration/hrx-release.env') }}
+
+    # build_manylinux.sh fetches the pinned package on the host (reusing the
+    # restored archive), builds every engine with FLM_USE_HRX=1 inside the
+    # digest-pinned manylinux_2_28 image as the runner user, then runs
+    # check_abi.sh and fails on a symbol version above manylinux_2_28.
+    - name: Build engines (HRX, manylinux_2_28)
+      if: inputs.runtime == 'hrx'
+      shell: bash
+      env:
+        FLM_ENGINES: ${{ inputs.engines || 'all' }}
+      run: bash flm-dev-kit/FLM_DLL/build_manylinux.sh
+
+    - name: Test HRX executable ownership
+      if: inputs.runtime == 'hrx'
+      shell: bash
+      run: |
+        set -euo pipefail
+        hdr=$(find hrx-integration/.hrx-release -name hrx_amdxdna.h -print -quit)
+        if [ -z "${hdr}" ]; then
+          echo "::error::hrx_amdxdna.h not found under hrx-integration/.hrx-release."
+          exit 1
+        fi
+        g++ -std=c++17 -O2 -Wall -Wextra \
+          -I flm-dev-kit/FLM_DLL/include -I "$(dirname "${hdr}")" \
+          flm-dev-kit/FLM_DLL/tests/hrx_executable_ownership_test.cpp \
+          -o "${RUNNER_TEMP}/hrx_executable_ownership_test"
+        "${RUNNER_TEMP}/hrx_executable_ownership_test"
+
+    # The checks that need the whole set of libraries: here when this job
+    # builds them all, in devkit-build-lib-assemble when it is one shard.
+    - name: Check the libraries
+      if: inputs.shard == ''
+      uses: ./.github/actions/devkit-build-lib-check
+      with:
+        runtime: ${{ inputs.runtime }}
+        engines: ${{ inputs.engines || 'all' }}
+        dir: flm-dev-kit/FLM_DLL/build/lib
+
+    # A shard's libraries are only for this run's assemble job, kept as long
+    # as devkit-libs-* so a re-run of a failed shard days later (which
+    # re-runs the assemble jobs too) still finds the other shards'.
+    - name: Upload libraries
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.shard == '' && format('devkit-libs-lin-{0}', inputs.runtime) || format('devkit-engine-shard-lin-{0}-{1}', inputs.runtime, inputs.shard) }}
+        path: flm-dev-kit/FLM_DLL/build/lib/*.so
+        retention-days: 7
+        if-no-files-found: error

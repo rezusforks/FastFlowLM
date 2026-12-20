@@ -112,7 +112,7 @@ The hero section is typically used at the top of a page for the main headline an
       style: ghost
   stats:
     - label: "Runtime size"
-      value: "~16 MB"
+      value: "~17 MB"
     - label: "Context"
       value: "Up to 256k tokens"
 ```
@@ -242,7 +242,7 @@ Displays an image or media with accompanying text content.
     src: "/assets/demo.gif"
     alt: "FastFlowLM demo"
     title: "Interactive Demo"
-    body: "Experience the power of NPU-first AI"
+    body: "Experience the power of local AI on Ryzen™ AI"
     items:
       - heading: "Feature 1"
         body: "Description of feature"

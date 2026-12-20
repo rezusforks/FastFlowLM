@@ -1,4 +1,29 @@
 #!/usr/bin/make -f
+
+# Backend selection, read from the environment so CI can build the HRX package
+# from the same tree: FLM_USE_HRX=ON plus FLM_CMAKE_ARGS="-DCMAKE_PREFIX_PATH=<hrx>".
+FLM_USE_HRX ?= OFF
+FLM_CMAKE_ARGS ?=
+
+# Cargo keeps the crates it downloads under CARGO_HOME, by default ~/.cargo, and
+# clean-chroot builders like sbuild set HOME to a directory that does not exist.
+# A CARGO_HOME from the environment, like the one of the CI container, stays.
+CARGO_HOME ?= $(CURDIR)/debian/cargo-home
+export CARGO_HOME
+
+# The XRT package needs the system XRT runtime; the HRX one bundles libhrx.
+# The oga-hipep backend (GPU models) builds only with XRT. It loads HIP and
+# hipBLASLt with dlopen() when a GPU model starts, so the XRT package recommends
+# them, and NPU models run without them.
+ifeq ($(FLM_USE_HRX),ON)
+FLM_RUNTIME_DEPENDS :=
+FLM_RUNTIME_RECOMMENDS :=
+else
+FLM_RUNTIME_DEPENDS := libxrt-npu2
+FLM_RUNTIME_RECOMMENDS := libamdhip64-7, libhipblaslt1
+FLM_CMAKE_ARGS += -DFLM_ENABLE_OGA_HIPEP=ON
+endif
+
 %:
 	dh $@
 
@@ -9,7 +34,7 @@ override_dh_dwz:
 	# dh_dwz is skipped because it causes issues with the binary structure
 
 override_dh_auto_configure:
-	cmake -S src -B build --preset linux-default
+	cmake -S src -B build --preset linux-default -DFLM_USE_HRX=$(FLM_USE_HRX) $(FLM_CMAKE_ARGS)
 
 override_dh_auto_build:
 	cmake --build build
@@ -20,5 +45,5 @@ override_dh_auto_install:
 	install -d debian/fastflowlm/opt/fastflowlm debian/fastflowlm/usr/bin
 	ln -sf /opt/fastflowlm/bin/flm debian/fastflowlm/usr/bin/flm
 
-	# Remove include directories
-	rm -rf debian/fastflowlm/opt/fastflowlm/include
+override_dh_gencontrol:
+	dh_gencontrol -- -Vflm:RuntimeDepends="$(FLM_RUNTIME_DEPENDS)" -Vflm:RuntimeRecommends="$(FLM_RUNTIME_RECOMMENDS)"
