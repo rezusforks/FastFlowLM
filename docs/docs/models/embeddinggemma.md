@@ -17,18 +17,72 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-> Embedding model requires to use with an LLM (load concurrently) for Server Mode.
-> Embedding model does not work under CLI Mode.
+> Embedding models run in Server Mode, alone or alongside an LLM.
 
 ### Server Mode 
 
 Start with embedding model enabled:
 
 ```shell
-flm serve gemma3:4b --embed 1 # Load the embedding model (embed-gemma:300m) in the background, with concurrent LLM loading (gemma3:4b).
+flm serve gemma3:4b --embed embed-gemma:300m
 ```
 
-Send file(s) to `POST /v1/embeddings` via any OpenAI Client or Open WebUI.
+As a standalone embedding server (no LLM):
+
+```shell
+flm serve embed-gemma:300m
+```
+
+`--embed` / `-e` take an embedding model tag (see `flm list`); `1` selects the default (embed-gemma:300m) and `0` disables embeddings alongside a chat model. An unknown tag, or the tag of a different kind of model, stops flm with an error.
+
+Send text to `POST /v1/embeddings` via an OpenAI client or Open WebUI. Set
+`model` to `embed-gemma:300m`. Embeddings require `--embed` or an embedding
+primary model; requests can select any catalog embedding tag once enabled.
+
+### Request options
+
+`input` is a string, an object with a `text` string and optional `task` and `title`,
+or a non-empty array of either, with one vector returned per input. Object inputs
+are a FastFlowLM extension to the OpenAI embedding request format; pre-tokenized
+input is not supported. The default vector has 768 dimensions. On `/v1/embeddings`,
+omit `dimensions`, set it to null, or request `768` for the original vector. Request
+`128`, `256` or `512` for a shorter, L2-normalized vector.
+
+`encoding_format` defaults to `float` (a JSON number array). Request `base64` for
+the same vector as a Base64 string of little-endian float32 values. Encoding does
+not change token usage. Plain string inputs must not be empty. EmbeddingGemma
+returns HTTP 400 if an input exceeds 2,048 tokens including the task prefix and
+special tokens. Split the text before retrying. The legacy `/api/embeddings`
+route keeps its original truncation and numeric output.
+
+For a batch, an invalid item fails the whole request; earlier items may already
+have been computed. Extension providers define their own token limits and supported
+dimensions.
+
+`input.task` is optional and case-sensitive. A string input, or an omitted, null
+or empty task, selects `query`:
+
+| Task | Prompt prefix |
+|---|---|
+| Default, `query` | <code>task: search result &#124; query: </code> |
+| `document` | <code>title: &lt;title&gt; &#124; text: </code> (`none` when omitted) |
+| `clustering` | <code>task: clustering &#124; query: </code> |
+| `classification` | <code>task: classification &#124; query: </code> |
+| `code_retrieval` | <code>task: code retrieval &#124; query: </code> |
+| `sentence_similarity` | <code>task: sentence similarity &#124; query: </code> |
+| `summarization` | <code>task: summarization &#124; query: </code> |
+
+With `input.task: "document"`, an object input can supply a `title` string; an omitted
+or null title uses `none`:
+
+```json
+{"model":"embed-gemma:300m","input":{"text":"Paris is in France.","title":"France","task":"document"},"dimensions":768}
+```
+
+These input fields and task names describe the built-in `embed-gemma:300m`
+model. Every embedding provider accepts a string input; its
+object fields, explicit tasks, default task and supported dimensions are
+model-specific. Consult the provider's documentation for those details.
 
 > see more API details here → [/v1/embeddings/](https://developers.openai.com/api/reference/python/resources/embeddings/methods/create)
 
