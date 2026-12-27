@@ -655,6 +655,11 @@ struct Location {
     size_t pos;
 };
 
+class TemplateException : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class Expression {
 protected:
     virtual Value do_evaluate(const std::shared_ptr<Context> & context) const = 0;
@@ -669,6 +674,8 @@ public:
     Value evaluate(const std::shared_ptr<Context> & context) const {
         try {
             return do_evaluate(context);
+        } catch (const TemplateException &) {
+            throw;
         } catch (const std::exception & e) {
             std::ostringstream out;
             out << e.what();
@@ -879,6 +886,8 @@ public:
             err << e.what();
             if (location_.source) err << error_location_suffix(*location_.source, location_.pos);
             throw LoopControlException(err.str(), e.control_type);
+        } catch (const TemplateException &) {
+            throw;
         } catch (const std::exception & e) {
             std::ostringstream err;
             err << e.what();
@@ -1313,6 +1322,28 @@ public:
     }
 };
 
+// `x is sameas y`: Jinja's identity test, which upstream minja does not parse (the
+// test takes an argument). Muse Glimmer's chat template asks `d is sameas false` to
+// tell an explicit false from an unset flag. Only none and the booleans are
+// singletons, so anything else is the same when it has the same type and value.
+class SameAsExpr : public Expression {
+    std::shared_ptr<Expression> left;
+    std::shared_ptr<Expression> right;
+    bool negated;
+public:
+    SameAsExpr(const Location & loc, std::shared_ptr<Expression> && l, std::shared_ptr<Expression> && r, bool n)
+      : Expression(loc), left(std::move(l)), right(std::move(r)), negated(n) {}
+    Value do_evaluate(const std::shared_ptr<Context> & context) const override {
+        auto l = left->evaluate(context);
+        auto r = right->evaluate(context);
+        bool same;
+        if (l.is_null() || r.is_null()) same = l.is_null() && r.is_null();
+        else if (l.is_boolean() || r.is_boolean()) same = l.is_boolean() && r.is_boolean() && l.get<bool>() == r.get<bool>();
+        else same = l.is_string() == r.is_string() && l.is_number() == r.is_number() && l == r;
+        return Value(negated ? !same : same);
+    }
+};
+
 static bool in(const Value & value, const Value & container) {
   return (((container.is_array() || container.is_object()) && container.contains(value)) ||
       (value.is_string() && container.is_string() &&
@@ -1351,6 +1382,14 @@ public:
               if (name == "iterable") return l.is_iterable();
               if (name == "sequence") return l.is_array();
               if (name == "defined") return !l.is_null();
+              // Upstream minja (commit 3e4c61c) implements `is defined` but not
+              // its negation, and throws on the test NAME before ever looking at
+              // the value -- so `x is undefined` fails even when x is set.
+              // VariableExpr::do_evaluate returns a null Value for a missing
+              // name, so this is the exact mirror of the line above.
+              // Qwen3.8-27B's chat template opens with
+              // `{%- if enable_thinking is undefined or enable_thinking is true %}`.
+              if (name == "undefined") return l.is_null();
               if (name == "true") return l.to_bool();
               if (name == "false") return !l.to_bool();
               throw std::runtime_error("Unknown type for 'is' operator: " + name);
@@ -1738,6 +1777,22 @@ private:
               case 'b': result += '\b'; break;
               case 'f': result += '\f'; break;
               case '\\': result += '\\'; break;
+              case 'x':
+                // "\xHH" is code point U+00HH, as in Python; anything but two hex digits stays as written
+                if (end - it > 2 && std::isxdigit(static_cast<unsigned char>(it[1])) &&
+                    std::isxdigit(static_cast<unsigned char>(it[2]))) {
+                  const int cp = std::stoi(std::string(it + 1, it + 3), nullptr, 16);
+                  if (cp < 0x80) {
+                    result += static_cast<char>(cp);
+                  } else {
+                    result += static_cast<char>(0xC0 | (cp >> 6));
+                    result += static_cast<char>(0x80 | (cp & 0x3F));
+                  }
+                  it += 2;
+                } else {
+                  result += *it;
+                }
+                break;
               default:
                 if (*it == quote) {
                   result += quote;
@@ -1810,7 +1865,20 @@ private:
       if (it == end) return nullptr;
       if (*it == '"' || *it == '\'') {
         auto str = parseString();
-        if (str) return std::make_shared<Value>(*str);
+        if (str) {
+          // Python / Jinja2 implicit concatenation of adjacent string literals:
+          //   "foo " "bar"  ==  "foo bar"
+          std::string result = *str;
+          while (true) {
+            auto mark = it;
+            consumeSpaces();
+            if (it == end || (*it != '"' && *it != '\'')) { it = mark; break; }
+            auto next_str = parseString();
+            if (!next_str) { it = mark; break; }
+            result += *next_str;
+          }
+          return std::make_shared<Value>(result);
+        }
       }
       static std::regex prim_tok(R"(true\b|True\b|false\b|False\b|None\b)");
       auto token = consumeToken(prim_tok);
@@ -1972,6 +2040,11 @@ private:
 
               auto identifier = parseIdentifier();
               if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+              if (identifier->get_name() == "sameas") {
+                auto other = parseStringConcat();
+                if (!other) throw std::runtime_error("Expected an expression after 'sameas'");
+                return std::make_shared<SameAsExpr>(left->location, std::move(left), std::move(other), negated);
+              }
 
               return std::make_shared<BinaryOpExpr>(
                   left->location,
@@ -2196,7 +2269,10 @@ private:
 
       auto value = parseValue();
 
-      while (it != end && consumeSpaces() && peekSymbols({ "[", "." })) {
+      // Upstream minja parses a call only after the [ and . postfixes, so the result of a
+      // call could not be indexed or called on, and Step-3.5-Flash's chat template, which
+      // writes render_content(message.content).startswith(...), failed to parse.
+      while (it != end && consumeSpaces() && peekSymbols({ "[", ".", "(" })) {
         if (!consumeToken("[").empty()) {
           std::shared_ptr<Expression> index;
           auto slice_loc = get_location();
@@ -2241,14 +2317,12 @@ private:
               auto key = std::make_shared<LiteralExpr>(identifier->location, Value(identifier->get_name()));
               value = std::make_shared<SubscriptExpr>(identifier->location, std::move(value), std::move(key));
             }
+        } else {
+          auto location = get_location();
+          auto callParams = parseCallArgs();
+          value = std::make_shared<CallExpr>(location, std::move(value), std::move(callParams));
         }
         consumeSpaces();
-      }
-
-      if (peekSymbols({ "(" })) {
-        auto location = get_location();
-        auto callParams = parseCallArgs();
-        value = std::make_shared<CallExpr>(location, std::move(value), std::move(callParams));
       }
       return value;
     }
@@ -2727,10 +2801,44 @@ inline std::shared_ptr<Context> Context::builtins() {
   auto globals = Value::object();
 
   globals.set("raise_exception", simple_function("raise_exception", { "message" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
-    throw std::runtime_error(args.at("message").get<std::string>());
+    throw TemplateException(args.at("message").get<std::string>());
   }));
-  globals.set("tojson", simple_function("tojson", { "value", "indent" }, [](const std::shared_ptr<Context> &, Value & args) {
-    return Value(args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true));
+  // Upstream minja takes no ensure_ascii and throws on an argument it does not
+  // know, so `x | tojson(ensure_ascii=False)` failed the whole render.
+  // Step-3.5-Flash's chat template writes it for every tool it lists, and
+  // Laguna-2.1's for every non-string tool call argument. dump() keeps non-ASCII
+  // text as it is, which is ensure_ascii=False; ensure_ascii=True escapes it as
+  // json.dumps does, \uXXXX with surrogate pairs past U+FFFF.
+  globals.set("tojson", simple_function("tojson", { "value", "indent", "ensure_ascii" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto text = args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true);
+    if (!args.get<bool>("ensure_ascii", false)) {
+      return Value(text);
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    auto escape = [&](uint32_t unit) {
+      out += "\\u";
+      for (int shift = 12; shift >= 0; shift -= 4) out += hex[(unit >> shift) & 0xF];
+    };
+    for (size_t i = 0; i < text.size();) {
+      const auto lead = static_cast<unsigned char>(text[i]);
+      if (lead < 0x80) {
+        out += text[i++];
+        continue;
+      }
+      const size_t len = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+      uint32_t code = lead & (0x7F >> len);
+      for (size_t k = 1; k < len && i + k < text.size(); ++k) code = (code << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+      i += len;
+      if (code >= 0x10000) {
+        code -= 0x10000;
+        escape(0xD800 + (code >> 10));
+        escape(0xDC00 + (code & 0x3FF));
+      } else {
+        escape(code);
+      }
+    }
+    return Value(out);
   }));
   globals.set("items", simple_function("items", { "object" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto items = Value::array();
@@ -2754,6 +2862,23 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("trim", simple_function("trim", { "text" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto & text = args.at("text");
     return text.is_null() ? text : Value(strip(text.get<std::string>()));
+  }));
+  // Jinja2's replace(s, old, new, count=None) filter, as the string method does it
+  globals.set("replace", simple_function("replace", { "text", "old", "new", "count" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto & text = args.at("text");
+    if (text.is_null()) return text;
+    auto str = text.get<std::string>();
+    const auto before = args.at("old").get<std::string>();
+    const auto after = args.at("new").get<std::string>();
+    auto count = args.contains("count") && !args.at("count").is_null() ? args.at("count").get<int64_t>()
+                                                                        : static_cast<int64_t>(str.length()) + 1;
+    size_t start_pos = 0;
+    while (count-- > 0 && (start_pos = str.find(before, start_pos)) != std::string::npos) {
+      str.replace(start_pos, before.length(), after);
+      start_pos += after.length();
+      if (before.empty()) start_pos++;  // "ab" -> "-a-b-", as Python does
+    }
+    return Value(str);
   }));
   auto char_transform_function = [](const std::string & name, const std::function<char(char)> & fn) {
     return simple_function(name, { "text" }, [=](const std::shared_ptr<Context> &, Value & args) {
@@ -2871,17 +2996,40 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // the key unique and sort compare by: Jinja folds the case of strings unless case_sensitive is set
+  // (Muse Glimmer's chat template sorts its tool recipients with unique and sort(case_sensitive=true))
+  auto compare_key = [](const Value & item, const Value & args) -> Value {
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      if (case_sensitive || !item.is_string()) return item;
+      auto s = item.get<std::string>();
+      std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+      return Value(s);
+  };
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [=](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        auto pair = seen.insert(compare_key(items.at(i), args));
         if (pair.second) {
           result.push_back(items.at(i));
         }
       }
+      return result;
+  }));
+  globals.set("sort", simple_function("sort", { "items", "reverse", "case_sensitive" }, [=](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("items");
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      std::vector<std::pair<Value, Value>> keyed;
+      for (size_t i = 0, n = items.size(); i < n; i++) keyed.emplace_back(compare_key(items.at(i), args), items.at(i));
+      // reversed, equal items still keep their order, as in Python
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      std::stable_sort(keyed.begin(), keyed.end(), [reverse](const auto & a, const auto & b) {
+          return reverse ? b.first < a.first : a.first < b.first;
+      });
+      auto result = Value::array();
+      for (auto & [key, item] : keyed) result.push_back(item);
       return result;
   }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
