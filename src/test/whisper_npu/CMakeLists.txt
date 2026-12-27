@@ -12,6 +12,7 @@ add_npu_test(
     SOURCES
         "${CMAKE_SOURCE_DIR}/../../common/whisper/modeling_whisper.cpp"
         "${CMAKE_SOURCE_DIR}/../../common/whisper/modeling_whisper_audio.cpp"
+        "${CMAKE_SOURCE_DIR}/../../include/lodepng/lodepng.cpp"
 )
 
 # Configure runtime linking to support both static Boost and dynamic tokenizers_cpp
@@ -29,16 +30,8 @@ target_link_libraries(test_whisper_npu PUBLIC
     whisper_npu
     xrt_coreutil
     aiebu_static
-    avformat
-    avcodec
-    avutil
-    swscale
-    swresample
     zlib
     libboost_program_options-vc143-mt-x64-1_88
-    libfftw3-3
-    libfftw3f-3
-    libfftw3l-3
 )
 
 # Add test target
